@@ -12,8 +12,13 @@ use crate::error::{RedisError, RedisResult};
 const MAX_RESP_DEPTH: usize = 64;
 /// Maximum bulk string payload size (512 MiB, matching Redis proto-max-bulk-len).
 const MAX_BULK_LEN: usize = 512 * 1024 * 1024;
+/// Maximum number of elements in a single RESP aggregate header.
+const MAX_AGGREGATE_LEN: usize = 16 * 1024 * 1024;
 /// Maximum line length for simple RESP header lines (1 MiB).
 const MAX_LINE_LEN: usize = 1024 * 1024;
+/// Threshold above which an empty read buffer is shrunk back to default capacity.
+const MAX_RETAINED_READ_BUF: usize = 65536;
+const DEFAULT_READ_BUF_CAP: usize = 8192;
 
 /// A dynamically typed Redis RESP2/RESP3 protocol value.
 #[derive(Clone, Debug, PartialEq)]
@@ -304,6 +309,9 @@ impl<R: AsyncRead + Unpin> RespReader<R> {
             if self.pos >= self.buf.len() {
                 self.buf.clear();
                 self.pos = 0;
+                if self.buf.capacity() > MAX_RETAINED_READ_BUF {
+                    self.buf.shrink_to(DEFAULT_READ_BUF_CAP);
+                }
             } else if self.pos >= 4096 {
                 let remaining = self.buf.len() - self.pos;
                 self.buf.copy_within(self.pos.., 0);
@@ -495,12 +503,12 @@ impl<R: AsyncRead + Unpin> RespReader<R> {
                     } else if count == 0 {
                         ready = Some(Value::Array(Vec::new()));
                     } else {
+                        let n = validate_aggregate_len(count, "array")?;
                         if stack.len() >= MAX_RESP_DEPTH {
                             return Err(RedisError::Protocol(
                                 "RESP nesting depth exceeds limit".to_string(),
                             ));
                         }
-                        let n = count as usize;
                         stack.push(FrameBuilder::Array {
                             items: Vec::with_capacity(n.min(4096)),
                             remaining: n,
@@ -514,12 +522,12 @@ impl<R: AsyncRead + Unpin> RespReader<R> {
                     } else if count == 0 {
                         ready = Some(Value::Set(Vec::new()));
                     } else {
+                        let n = validate_aggregate_len(count, "set")?;
                         if stack.len() >= MAX_RESP_DEPTH {
                             return Err(RedisError::Protocol(
                                 "RESP nesting depth exceeds limit".to_string(),
                             ));
                         }
-                        let n = count as usize;
                         stack.push(FrameBuilder::Set {
                             items: Vec::with_capacity(n.min(4096)),
                             remaining: n,
@@ -533,12 +541,12 @@ impl<R: AsyncRead + Unpin> RespReader<R> {
                     } else if count == 0 {
                         ready = Some(Value::Map(Vec::new()));
                     } else {
+                        let n = validate_aggregate_len(count, "map")?;
                         if stack.len() >= MAX_RESP_DEPTH {
                             return Err(RedisError::Protocol(
                                 "RESP nesting depth exceeds limit".to_string(),
                             ));
                         }
-                        let n = count as usize;
                         stack.push(FrameBuilder::Map {
                             pairs: Vec::with_capacity(n.min(4096)),
                             pending_key: None,
@@ -554,12 +562,12 @@ impl<R: AsyncRead + Unpin> RespReader<R> {
                             data: Vec::new(),
                         });
                     } else {
+                        let n = validate_aggregate_len(count, "push")?;
                         if stack.len() >= MAX_RESP_DEPTH {
                             return Err(RedisError::Protocol(
                                 "RESP nesting depth exceeds limit".to_string(),
                             ));
                         }
-                        let n = count as usize;
                         stack.push(FrameBuilder::Push {
                             items: Vec::with_capacity(n.min(4096)),
                             remaining: n,
@@ -569,14 +577,16 @@ impl<R: AsyncRead + Unpin> RespReader<R> {
                 b'|' => {
                     let count = parse_isize(body, "attribute length")?;
                     if count > 0 {
+                        let n = validate_aggregate_len(count, "attribute")?;
+                        let remaining_values = n.checked_mul(2).ok_or_else(|| {
+                            RedisError::Protocol("RESP attribute length overflow".to_string())
+                        })?;
                         if stack.len() >= MAX_RESP_DEPTH {
                             return Err(RedisError::Protocol(
                                 "RESP nesting depth exceeds limit".to_string(),
                             ));
                         }
-                        stack.push(FrameBuilder::Attribute {
-                            remaining_values: (count as usize) * 2,
-                        });
+                        stack.push(FrameBuilder::Attribute { remaining_values });
                     }
                 }
                 other => {
@@ -717,6 +727,19 @@ fn find_crlf(slice: &[u8]) -> Option<usize> {
         i += 1;
     }
     None
+}
+
+fn validate_aggregate_len(count: isize, label: &str) -> RedisResult<usize> {
+    let n = count as usize;
+    if n > MAX_AGGREGATE_LEN {
+        return Err(RedisError::Protocol(
+            format!(
+            "RESP {} length {} exceeds limit",
+            label, n
+        ),
+        ));
+    }
+    Ok(n)
 }
 
 fn parse_isize(body: &[u8], label: &str) -> RedisResult<isize> {

@@ -195,7 +195,11 @@ pub struct Connection {
     writer: WriteHalf<Stream>,
     response_timeout: Option<Duration>,
     write_buf: Vec<u8>,
+    poisoned: bool,
 }
+
+const MAX_RETAINED_WRITE_BUF: usize = 65536;
+const DEFAULT_WRITE_BUF_CAP: usize = 8192;
 
 impl Connection {
     pub(crate) async fn connect(info: &ConnectionInfo) -> RedisResult<Connection> {
@@ -220,10 +224,17 @@ impl Connection {
             writer: wr,
             response_timeout: info.response_timeout,
             write_buf: Vec::with_capacity(1024),
+            poisoned: false,
         };
 
         conn.initialize(info).await?;
         Ok(conn)
+    }
+
+    /// Returns `true` if this connection encountered a transport error, timeout, or mid-flight
+    /// cancellation that may have left the RESP stream desynchronized.
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
     }
 
     async fn initialize(&mut self, info: &ConnectionInfo) -> RedisResult<()> {
@@ -302,25 +313,50 @@ impl Connection {
     ) {
         (self.reader, self.writer, self.response_timeout)
     }
+    fn reset_write_buf(&mut self) {
+        self.write_buf.clear();
+        if self.write_buf.capacity() > MAX_RETAINED_WRITE_BUF {
+            self.write_buf.shrink_to(DEFAULT_WRITE_BUF_CAP);
+        }
+    }
 }
 
 impl RedisConn for Connection {
     async fn send_cmd(&mut self, command: &Cmd) -> RedisResult<Value> {
-        self.write_buf.clear();
+        if self.poisoned {
+            return Err(RedisError::Closed(
+                "Redis connection is poisoned after an earlier error, timeout, or cancellation"
+                    .to_string(),
+            ));
+        }
+        self.reset_write_buf();
         command.encode_into(&mut self.write_buf);
+        // Mark poisoned before any async I/O so external future cancellation or timeout cannot
+        // leave a partially read frame or unread reply behind on a reusable connection.
+        self.poisoned = true;
         self.writer.write_all(self.write_buf.as_slice()).await?;
         self.writer.flush().await?;
-        self.read_reply().await
+        let reply = self.read_reply().await?;
+        self.poisoned = false;
+        self.reset_write_buf();
+        Ok(reply)
     }
 
     async fn send_pipeline(&mut self, cmds: &[Cmd]) -> RedisResult<Vec<Value>> {
         if cmds.is_empty() {
             return Ok(Vec::new());
         }
-        self.write_buf.clear();
+        if self.poisoned {
+            return Err(RedisError::Closed(
+                "Redis connection is poisoned after an earlier error, timeout, or cancellation"
+                    .to_string(),
+            ));
+        }
+        self.reset_write_buf();
         for c in cmds {
             c.encode_into(&mut self.write_buf);
         }
+        self.poisoned = true;
         self.writer.write_all(self.write_buf.as_slice()).await?;
         self.writer.flush().await?;
 
@@ -328,6 +364,8 @@ impl RedisConn for Connection {
         for _ in 0..cmds.len() {
             replies.push(self.read_reply().await?);
         }
+        self.poisoned = false;
+        self.reset_write_buf();
         Ok(replies)
     }
 }
@@ -457,28 +495,49 @@ async fn run_mux_driver(
 ) {
     let (in_flight_tx, mut in_flight_rx) =
         mpsc::unbounded_channel::<(usize, oneshot::Sender<RedisResult<Vec<Value>>>)>();
+    let (abort_tx, mut abort_rx) = oneshot::channel::<()>();
 
-    // Reader task decodes replies strictly in FIFO request order.
+    // Reader task decodes replies strictly in FIFO request order and exits promptly if the writer
+    // signals transport failure.
     let reader_task = spawn(async move {
+        let mut aborted = false;
         while let Some((count, reply_tx)) = in_flight_rx.recv().await {
+            if aborted {
+                let _ = reply_tx.send(Err(RedisError::Closed(
+                    "Redis multiplexed connection write failed".to_string(),
+                )));
+                continue;
+            }
             let mut batch = Vec::with_capacity(count);
             let mut failed: Option<RedisError> = None;
             for _ in 0..count {
                 loop {
-                    match reader.read_value().await {
-                        Ok(Some(Value::Push { .. })) => continue,
-                        Ok(Some(val)) => {
+                    let read_fut = reader.read_value();
+                    let next_frame = select {
+                        res = read_fut => Some(res),
+                        _ = &mut abort_rx => None,
+                    };
+                    match next_frame {
+                        Some(Ok(Some(Value::Push { .. }))) => continue,
+                        Some(Ok(Some(val))) => {
                             batch.push(val);
                             break;
                         }
-                        Ok(None) => {
+                        Some(Ok(None)) => {
                             failed = Some(RedisError::Closed(
                                 "Redis server closed the connection".to_string(),
                             ));
                             break;
                         }
-                        Err(e) => {
+                        Some(Err(e)) => {
                             failed = Some(e);
+                            break;
+                        }
+                        None => {
+                            aborted = true;
+                            failed = Some(RedisError::Closed(
+                                "Redis multiplexed connection write failed".to_string(),
+                            ));
                             break;
                         }
                     }
@@ -503,8 +562,12 @@ async fn run_mux_driver(
 
     // Writer loop coalesces all immediately queued requests into one write/flush batch.
     let mut write_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut write_failed = false;
     while let Some(first) = rx.recv().await {
         write_buf.clear();
+        if write_buf.capacity() > MAX_RETAINED_WRITE_BUF {
+            write_buf.shrink_to(DEFAULT_WRITE_BUF_CAP);
+        }
         write_buf.extend_from_slice(first.payload.as_slice());
         if in_flight_tx
             .send((first.expected_replies, first.reply_tx))
@@ -512,21 +575,31 @@ async fn run_mux_driver(
         {
             break;
         }
+        let mut reader_closed = false;
         while let Ok(next) = rx.try_recv() {
             write_buf.extend_from_slice(next.payload.as_slice());
             if in_flight_tx
                 .send((next.expected_replies, next.reply_tx))
                 .is_err()
             {
+                reader_closed = true;
                 break;
             }
         }
+        if reader_closed {
+            break;
+        }
         if writer.write_all(write_buf.as_slice()).await.is_err() || writer.flush().await.is_err() {
+            write_failed = true;
             break;
         }
     }
 
     drop(in_flight_tx);
+    if write_failed {
+        let _ = abort_tx.send(());
+        let _ = writer.shutdown().await;
+    }
     let _ = reader_task.await;
 }
 
@@ -548,6 +621,27 @@ struct PoolInner {
 #[derive(Clone)]
 pub struct Pool {
     inner: Arc<PoolInner>,
+}
+
+/// RAII guard ensuring a forgotten pool semaphore permit is always released if `Pool::get`
+/// returns an error, panics, or is cancelled across an `.await` point.
+struct PermitGuard {
+    pool: Arc<PoolInner>,
+    armed: bool,
+}
+
+impl PermitGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PermitGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.pool.permits.add_permits(1);
+        }
+    }
 }
 
 impl Pool {
@@ -591,39 +685,52 @@ impl Pool {
         };
         let permit =
             acquired.map_err(|_| RedisError::Closed("Redis connection pool closed".to_string()))?;
-        // Convert borrowed permit into manual permit accounting released in PooledConnection::drop.
+        // Transfer permit ownership to an exception- and cancellation-safe RAII guard until
+        // PooledConnection is returned.
         permit.forget();
+        let mut permit_guard = PermitGuard {
+            pool: self.inner.clone(),
+            armed: true,
+        };
 
-        let maybe_conn = { self.inner.idle.lock().unwrap().pop_front() };
-        if let Some(mut conn) = maybe_conn {
-            if self.inner.config.test_on_checkout {
-                if cmd("PING").exec(&mut conn).await.is_ok() {
-                    return Ok(PooledConnection {
-                        pool: self.inner.clone(),
-                        conn: Some(conn),
-                        broken: false,
-                    });
+        loop {
+            let maybe_conn = { self.inner.idle.lock().unwrap().pop_front() };
+            match maybe_conn {
+                Some(mut conn) => {
+                    if conn.is_poisoned() {
+                        continue;
+                    }
+                    if self.inner.config.test_on_checkout {
+                        if cmd("PING").exec(&mut conn).await.is_ok() {
+                            permit_guard.disarm();
+                            return Ok(PooledConnection {
+                                pool: self.inner.clone(),
+                                conn: Some(conn),
+                                broken: false,
+                            });
+                        }
+                        // Discard dead idle connection and try the next idle one (or connect
+                        // fresh).
+                    } else {
+                        permit_guard.disarm();
+                        return Ok(PooledConnection {
+                            pool: self.inner.clone(),
+                            conn: Some(conn),
+                            broken: false,
+                        });
+                    }
                 }
-            } else {
-                return Ok(PooledConnection {
-                    pool: self.inner.clone(),
-                    conn: Some(conn),
-                    broken: false,
-                });
+                None => break,
             }
         }
 
-        match self.inner.client.get_connection().await {
-            Ok(conn) => Ok(PooledConnection {
-                pool: self.inner.clone(),
-                conn: Some(conn),
-                broken: false,
-            }),
-            Err(e) => {
-                self.inner.permits.add_permits(1);
-                Err(e)
-            }
-        }
+        let conn = self.inner.client.get_connection().await?;
+        permit_guard.disarm();
+        Ok(PooledConnection {
+            pool: self.inner.clone(),
+            conn: Some(conn),
+            broken: false,
+        })
     }
 }
 
@@ -683,6 +790,7 @@ impl Drop for PooledConnection {
     fn drop(&mut self) {
         if !self.broken
             && let Some(conn) = self.conn.take()
+            && !conn.is_poisoned()
         {
             let mut idle = self.pool.idle.lock().unwrap();
             if idle.len() < self.pool.config.max_size {

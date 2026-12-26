@@ -5,6 +5,7 @@
 use std::{
     collections::HashMap,
     sync::{Arc, aio::Mutex as AsyncMutex},
+    task::spawn,
     time::sleep,
 };
 
@@ -108,14 +109,19 @@ impl ClusterClient {
     }
 }
 
+struct CachedNode {
+    conn: MultiplexedConnection,
+    readonly: bool,
+}
+
 struct ClusterState {
     slots: Vec<SlotRange>,
-    nodes: HashMap<String, MultiplexedConnection>,
+    nodes: HashMap<String, CachedNode>,
     rr_cursor: usize,
 }
 
 impl ClusterState {
-    fn node_for_slot(&self, slot: u16) -> Option<String> {
+    fn node_for_slot(&mut self, slot: u16, allow_replica: bool) -> Option<(String, bool)> {
         // Binary search on sorted SlotRange intervals.
         let mut lo = 0usize;
         let mut hi = self.slots.len();
@@ -127,7 +133,12 @@ impl ClusterState {
             } else if slot > range.end {
                 lo = mid + 1;
             } else {
-                return Some(range.master.clone());
+                if allow_replica && !range.replicas.is_empty() {
+                    let idx = self.rr_cursor % range.replicas.len();
+                    self.rr_cursor = self.rr_cursor.wrapping_add(1);
+                    return Some((range.replicas[idx].clone(), true));
+                }
+                return Some((range.master.clone(), false));
             }
         }
         None
@@ -241,11 +252,17 @@ impl ClusterConnection {
 
         let mut last_err: Option<RedisError> = None;
         for addr in candidates {
-            match self.get_or_connect_node(addr.as_str()).await {
+            let fallback_host = split_host_port(addr.as_str())
+                .map(|(h, _)| h)
+                .unwrap_or_default();
+            match self.get_or_connect_node(addr.as_str(), false).await {
                 Ok(mut node_conn) => {
                     let query = cmd("CLUSTER").arg("SLOTS");
                     match node_conn.send_cmd(&query).await {
-                        Ok(val) => match val.into_result().and_then(parse_cluster_slots) {
+                        Ok(val) => match val
+                            .into_result()
+                            .and_then(|v| parse_cluster_slots(v, fallback_host.as_str()))
+                        {
                             Ok(mut ranges) if !ranges.is_empty() => {
                                 ranges.sort_by_key(|r| r.start);
                                 let mut st = self.inner.state.lock().await;
@@ -276,21 +293,37 @@ impl ClusterConnection {
         }))
     }
 
-    async fn get_or_connect_node(&self, addr: &str) -> RedisResult<MultiplexedConnection> {
+    async fn get_or_connect_node(
+        &self,
+        addr: &str,
+        readonly: bool,
+    ) -> RedisResult<MultiplexedConnection> {
         {
             let st = self.inner.state.lock().await;
-            if let Some(conn) = st.nodes.get(addr) {
-                return Ok(conn.clone());
+            if let Some(cached) = st.nodes.get(addr)
+                && cached.readonly == readonly
+            {
+                return Ok(cached.conn.clone());
             }
         }
 
         let (host, port) = split_host_port(addr)?;
         let info = self.inner.template.with_endpoint(host, port);
         let client = Client::from_info(info);
-        let conn = client.get_multiplexed_connection().await?;
+        let mut raw_conn = client.get_connection().await?;
+        if readonly {
+            cmd("READONLY").exec(&mut raw_conn).await?;
+        }
+        let conn = MultiplexedConnection::from_connection(raw_conn);
 
         let mut st = self.inner.state.lock().await;
-        st.nodes.insert(addr.to_string(), conn.clone());
+        st.nodes.insert(
+            addr.to_string(),
+            CachedNode {
+                conn: conn.clone(),
+                readonly,
+            },
+        );
         Ok(conn)
     }
 
@@ -299,22 +332,33 @@ impl ClusterConnection {
         st.nodes.remove(addr);
     }
 
-    async fn resolve_target_addr(&self, slot: Option<u16>) -> RedisResult<String> {
+    async fn resolve_target_addr(
+        &self,
+        slot: Option<u16>,
+        allow_replica: bool,
+    ) -> RedisResult<(String, bool)> {
         let mut st = self.inner.state.lock().await;
         if let Some(s) = slot
-            && let Some(addr) = st.node_for_slot(s)
+            && let Some(target) = st.node_for_slot(s, allow_replica)
         {
-            return Ok(addr);
+            return Ok(target);
         }
         st.any_node()
             .or_else(|| self.inner.seeds.first().map(|s| s.addr_string()))
+            .map(|a| (a, false))
             .ok_or_else(|| RedisError::Cluster("no Redis Cluster nodes available".to_string()))
     }
 
     /// Executes a command on a specific node address, optionally preceded by `ASKING` in the same
     /// pipeline (for `ASK` redirects).
-    async fn execute_on_node(&self, addr: &str, command: &Cmd, asking: bool) -> RedisResult<Value> {
-        let mut conn = self.get_or_connect_node(addr).await?;
+    async fn execute_on_node(
+        &self,
+        addr: &str,
+        readonly: bool,
+        command: &Cmd,
+        asking: bool,
+    ) -> RedisResult<Value> {
+        let mut conn = self.get_or_connect_node(addr, readonly).await?;
         let res = if asking {
             let batch = [cmd("ASKING"), command.clone()];
             let mut replies = conn.send_pipeline(&batch).await?;
@@ -346,14 +390,18 @@ impl ClusterConnection {
     async fn execute_single_slot_pipeline(
         &self,
         slot: Option<u16>,
+        allow_replica: bool,
         cmds: &[Cmd],
     ) -> RedisResult<Vec<Value>> {
-        let mut target_addr = self.resolve_target_addr(slot).await?;
+        let (mut target_addr, mut target_readonly) =
+            self.resolve_target_addr(slot, allow_replica).await?;
         let mut asking = false;
         let max_retries = self.inner.config.max_retries;
 
         for attempt in 0..=max_retries {
-            let conn_res = self.get_or_connect_node(target_addr.as_str()).await;
+            let conn_res = self
+                .get_or_connect_node(target_addr.as_str(), target_readonly)
+                .await;
             let mut conn = match conn_res {
                 Ok(c) => c,
                 Err(e) => {
@@ -361,7 +409,9 @@ impl ClusterConnection {
                         return Err(e);
                     }
                     let _ = self.refresh_slots().await;
-                    target_addr = self.resolve_target_addr(slot).await?;
+                    let (next_addr, next_ro) = self.resolve_target_addr(slot, false).await?;
+                    target_addr = next_addr;
+                    target_readonly = next_ro;
                     asking = false;
                     sleep(self.inner.config.retry_delay).await;
                     continue;
@@ -405,12 +455,13 @@ impl ClusterConnection {
                                     st.update_single_slot(s, addr.clone());
                                 }
                                 target_addr = addr;
+                                target_readonly = false;
                                 asking = false;
-                                let _ = self.refresh_slots().await;
                                 continue;
                             }
                             ServerErrorKind::Ask { addr, .. } => {
                                 target_addr = addr;
+                                target_readonly = false;
                                 asking = true;
                                 continue;
                             }
@@ -418,7 +469,10 @@ impl ClusterConnection {
                                 asking = false;
                                 sleep(self.inner.config.retry_delay).await;
                                 let _ = self.refresh_slots().await;
-                                target_addr = self.resolve_target_addr(slot).await?;
+                                let (next_addr, next_ro) =
+                                    self.resolve_target_addr(slot, false).await?;
+                                target_addr = next_addr;
+                                target_readonly = next_ro;
                                 continue;
                             }
                             _ => return Ok(replies),
@@ -432,7 +486,9 @@ impl ClusterConnection {
                         return Err(e);
                     }
                     let _ = self.refresh_slots().await;
-                    target_addr = self.resolve_target_addr(slot).await?;
+                    let (next_addr, next_ro) = self.resolve_target_addr(slot, false).await?;
+                    target_addr = next_addr;
+                    target_readonly = next_ro;
                     asking = false;
                     sleep(self.inner.config.retry_delay).await;
                 }
@@ -448,13 +504,15 @@ impl ClusterConnection {
 impl RedisConn for ClusterConnection {
     async fn send_cmd(&mut self, command: &Cmd) -> RedisResult<Value> {
         let slot = command.routing_key().map(key_slot);
-        let mut target_addr = self.resolve_target_addr(slot).await?;
+        let allow_replica = self.inner.config.read_from_replicas && command.is_readonly();
+        let (mut target_addr, mut target_readonly) =
+            self.resolve_target_addr(slot, allow_replica).await?;
         let mut asking = false;
         let max_retries = self.inner.config.max_retries;
 
         for attempt in 0..=max_retries {
             match self
-                .execute_on_node(target_addr.as_str(), command, asking)
+                .execute_on_node(target_addr.as_str(), target_readonly, command, asking)
                 .await
             {
                 Ok(Value::ServerError(msg)) => {
@@ -469,12 +527,13 @@ impl RedisConn for ClusterConnection {
                                 st.update_single_slot(s, addr.clone());
                             }
                             target_addr = addr;
+                            target_readonly = false;
                             asking = false;
-                            let _ = self.refresh_slots().await;
                             continue;
                         }
                         ServerErrorKind::Ask { addr, .. } => {
                             target_addr = addr;
+                            target_readonly = false;
                             asking = true;
                             continue;
                         }
@@ -482,7 +541,10 @@ impl RedisConn for ClusterConnection {
                             asking = false;
                             sleep(self.inner.config.retry_delay).await;
                             let _ = self.refresh_slots().await;
-                            target_addr = self.resolve_target_addr(slot).await?;
+                            let (next_addr, next_ro) =
+                                self.resolve_target_addr(slot, false).await?;
+                            target_addr = next_addr;
+                            target_readonly = next_ro;
                             continue;
                         }
                         _ => return Ok(Value::ServerError(msg)),
@@ -494,7 +556,9 @@ impl RedisConn for ClusterConnection {
                         return Err(e);
                     }
                     let _ = self.refresh_slots().await;
-                    target_addr = self.resolve_target_addr(slot).await?;
+                    let (next_addr, next_ro) = self.resolve_target_addr(slot, false).await?;
+                    target_addr = next_addr;
+                    target_readonly = next_ro;
                     asking = false;
                     sleep(self.inner.config.retry_delay).await;
                 }
@@ -510,6 +574,8 @@ impl RedisConn for ClusterConnection {
         if cmds.is_empty() {
             return Ok(Vec::new());
         }
+
+        let is_atomic = is_atomic_pipeline(cmds);
 
         // Check if all routed commands belong to a single hash slot (required for MULTI/EXEC and
         // fast-path single-shard pipelining).
@@ -529,18 +595,108 @@ impl RedisConn for ClusterConnection {
             }
         }
 
-        if !multi_slot {
-            return self.execute_single_slot_pipeline(common_slot, cmds).await;
+        if is_atomic && multi_slot {
+            return Err(RedisError::Cluster(
+                "CROSSSLOT: atomic MULTI/EXEC pipeline commands must hash to the same slot"
+                    .to_string(),
+            ));
         }
 
-        // Multi-slot non-atomic pipeline: execute each command routed to its owning shard and
-        // preserve original reply order.
-        let mut out = Vec::with_capacity(cmds.len());
-        for c in cmds {
-            out.push(self.send_cmd(c).await?);
+        if !multi_slot {
+            let allow_replica = !is_atomic
+                && self.inner.config.read_from_replicas
+                && cmds.iter().all(|c| c.is_readonly());
+            return self
+                .execute_single_slot_pipeline(common_slot, allow_replica, cmds)
+                .await;
         }
-        Ok(out)
+
+        // Multi-slot non-atomic pipeline: group commands by currently resolved shard and dispatch
+        // shard batches concurrently, falling back to per-command retry on any redirect or error.
+        let mut groups: Vec<(String, bool, Vec<(usize, Cmd)>)> = Vec::new();
+        for (idx, c) in cmds.iter().enumerate() {
+            let slot = c.routing_key().map(key_slot);
+            let allow_ro = self.inner.config.read_from_replicas && c.is_readonly();
+            let (addr, ro) = self.resolve_target_addr(slot, allow_ro).await?;
+            if let Some(g) = groups.iter_mut().find(|(a, r, _)| *a == addr && *r == ro) {
+                g.2.push((idx, c.clone()));
+            } else {
+                groups.push((addr, ro, vec![(idx, c.clone())]));
+            }
+        }
+
+        let mut handles = Vec::with_capacity(groups.len());
+        for (addr, ro, items) in groups {
+            let mut cluster_conn = self.clone();
+            handles.push(spawn(async move {
+                let batch_cmds: Vec<Cmd> = items.iter().map(|(_, c)| c.clone()).collect();
+                let batch_res = match cluster_conn.get_or_connect_node(addr.as_str(), ro).await {
+                    Ok(mut node_conn) => node_conn.send_pipeline(batch_cmds.as_slice()).await,
+                    Err(e) => Err(e),
+                };
+
+                let mut resolved: Vec<(usize, Value)> = Vec::with_capacity(items.len());
+                match batch_res {
+                    Ok(replies) if replies.len() == items.len() => {
+                        for ((orig_idx, orig_cmd), reply) in items.into_iter().zip(replies) {
+                            let needs_retry = match &reply {
+                                Value::ServerError(msg) => {
+                                    matches!(
+                                    ServerErrorKind::parse(msg.as_str()),
+                                    ServerErrorKind::Moved { .. }
+                                        | ServerErrorKind::Ask { .. }
+                                        | ServerErrorKind::TryAgain
+                                        | ServerErrorKind::ClusterDown
+                                )
+                                }
+                                _ => false,
+                            };
+                            if needs_retry {
+                                let retried = cluster_conn.send_cmd(&orig_cmd).await?;
+                                resolved.push((orig_idx, retried));
+                            } else {
+                                resolved.push((orig_idx, reply));
+                            }
+                        }
+                    }
+                    _ => {
+                        cluster_conn.evict_node(addr.as_str()).await;
+                        for (orig_idx, orig_cmd) in items {
+                            let retried = cluster_conn.send_cmd(&orig_cmd).await?;
+                            resolved.push((orig_idx, retried));
+                        }
+                    }
+                }
+                RedisResult::Ok(resolved)
+            }));
+        }
+
+        let mut out: Vec<Option<Value>> = vec![None; cmds.len()];
+        for h in handles {
+            let shard_results = h.await.map_err(|_| {
+                RedisError::Closed("cluster pipeline shard task aborted".to_string())
+            })??;
+            for (idx, val) in shard_results {
+                out[idx] = Some(val);
+            }
+        }
+        Ok(out.into_iter().map(|v| v.unwrap_or(Value::Nil)).collect())
     }
+}
+
+fn is_atomic_pipeline(cmds: &[Cmd]) -> bool {
+    if cmds.len() < 2 {
+        return false;
+    }
+    let first = cmds
+        .first()
+        .and_then(|c| c.command_name())
+        .map_or(false, |s| s.eq_ignore_ascii_case("MULTI"));
+    let last = cmds
+        .last()
+        .and_then(|c| c.command_name())
+        .map_or(false, |s| s.eq_ignore_ascii_case("EXEC"));
+    first && last
 }
 
 fn find_redirect_in_replies(replies: &[Value]) -> Option<ServerErrorKind> {
@@ -561,7 +717,7 @@ fn find_redirect_in_replies(replies: &[Value]) -> Option<ServerErrorKind> {
     None
 }
 
-fn parse_cluster_slots(raw: Value) -> RedisResult<Vec<SlotRange>> {
+fn parse_cluster_slots(raw: Value, fallback_host: &str) -> RedisResult<Vec<SlotRange>> {
     let entries = match raw {
         Value::Array(items) => items,
         other => {
@@ -590,10 +746,10 @@ fn parse_cluster_slots(raw: Value) -> RedisResult<Vec<SlotRange>> {
         let mut it = items.into_iter();
         let start = u16::from_redis_value(it.next().unwrap())?;
         let end = u16::from_redis_value(it.next().unwrap())?;
-        let master = parse_node_endpoint(it.next().unwrap())?;
+        let master = parse_node_endpoint(it.next().unwrap(), fallback_host)?;
         let mut replicas = Vec::new();
         for rep in it {
-            if let Ok(addr) = parse_node_endpoint(rep) {
+            if let Ok(addr) = parse_node_endpoint(rep, fallback_host) {
                 replicas.push(addr);
             }
         }
@@ -607,11 +763,24 @@ fn parse_cluster_slots(raw: Value) -> RedisResult<Vec<SlotRange>> {
     Ok(ranges)
 }
 
-fn parse_node_endpoint(val: Value) -> RedisResult<String> {
+fn parse_node_endpoint(val: Value, fallback_host: &str) -> RedisResult<String> {
     match val {
         Value::Array(mut parts) if parts.len() >= 2 => {
             let port = u16::from_redis_value(parts.remove(1))?;
-            let host = String::from_redis_value(parts.remove(0))?;
+            let raw_host = match parts.remove(0) {
+                Value::Nil => String::new(),
+                other => String::from_redis_value(other)?,
+            };
+            let host = if raw_host.is_empty() {
+                fallback_host
+            } else {
+                raw_host.as_str()
+            };
+            if host.is_empty() {
+                return Err(RedisError::Cluster(
+                    "cluster node entry has empty host and no fallback host".to_string(),
+                ));
+            }
             if host.contains(':') && !host.starts_with('[') {
                 Ok(format!("[{}]:{}", host, port))
             } else {

@@ -143,16 +143,72 @@ pub trait Commands: RedisConn + Sized {
 
     /// Gets multiple keys in one request (`MGET`).
     async fn mget<K: ToRedisArgs, V: FromRedisValue>(&mut self, keys: &[K]) -> RedisResult<Vec<V>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
         cmd("MGET").arg_slice(keys).query(self).await
     }
 
     /// Sets multiple `(key, value)` pairs atomically (`MSET`).
     async fn mset<K: ToRedisArgs, V: ToRedisArgs>(&mut self, items: &[(K, V)]) -> RedisResult<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
         let mut c = cmd("MSET");
         for (k, v) in items {
             c = c.arg(k).arg(v);
         }
         c.exec(self).await
+    }
+
+    /// Serializes `value` as JSON and stores it at `key` (`SET`, requires the `json` feature).
+    #[cfg(feature = "json")]
+    async fn set_json<K: ToRedisArgs, V: serde::Serialize>(
+        &mut self,
+        key: K,
+        value: &V,
+    ) -> RedisResult<()> {
+        let encoded = json::to_string(value)
+            .map_err(|e| RedisError::Type(format!("JSON encode error: {}", e)))?;
+        cmd("SET").arg(key).arg(encoded).exec(self).await
+    }
+
+    /// Serializes `value` as JSON and stores it at `key` with an expiration in seconds
+    /// (`SET ... EX`, requires the `json` feature).
+    #[cfg(feature = "json")]
+    async fn set_json_ex<K: ToRedisArgs, V: serde::Serialize>(
+        &mut self,
+        key: K,
+        value: &V,
+        seconds: u64,
+    ) -> RedisResult<()> {
+        let encoded = json::to_string(value)
+            .map_err(|e| RedisError::Type(format!("JSON encode error: {}", e)))?;
+        cmd("SET")
+            .arg(key)
+            .arg(encoded)
+            .arg("EX")
+            .arg(seconds)
+            .exec(self)
+            .await
+    }
+
+    /// Reads `key` and deserializes its JSON string payload into `Option<V>` (`GET`, requires
+    /// the `json` feature).
+    #[cfg(feature = "json")]
+    async fn get_json<K: ToRedisArgs, V: serde::de::DeserializeOwned>(
+        &mut self,
+        key: K,
+    ) -> RedisResult<Option<V>> {
+        let raw: Option<String> = cmd("GET").arg(key).query(self).await?;
+        match raw {
+            None => Ok(None),
+            Some(s) => {
+                let parsed: V = json::from_str(s.as_str())
+                    .map_err(|e| RedisError::Type(format!("JSON decode error: {}", e)))?;
+                Ok(Some(parsed))
+            }
+        }
     }
 
     /// Increments the integer value of `key` by `delta` (`INCRBY`).
@@ -279,6 +335,9 @@ pub trait Commands: RedisConn + Sized {
 
     /// Watches `keys` for optimistic locking prior to an atomic `MULTI`/`EXEC` transaction.
     async fn watch<K: ToRedisArgs>(&mut self, keys: &[K]) -> RedisResult<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
         cmd("WATCH").arg_slice(keys).exec(self).await
     }
 
@@ -316,6 +375,9 @@ pub trait Commands: RedisConn + Sized {
         key: K,
         items: &[(F, V)],
     ) -> RedisResult<usize> {
+        if items.is_empty() {
+            return Ok(0);
+        }
         let mut c = cmd("HSET").arg(key);
         for (f, v) in items {
             c = c.arg(f).arg(v);
@@ -429,6 +491,9 @@ pub trait Commands: RedisConn + Sized {
         keys: &[K],
         timeout_secs: f64,
     ) -> RedisResult<Option<(String, V)>> {
+        if keys.is_empty() {
+            return Ok(None);
+        }
         cmd("BLPOP")
             .arg_slice(keys)
             .arg(timeout_secs)
@@ -442,6 +507,9 @@ pub trait Commands: RedisConn + Sized {
         keys: &[K],
         timeout_secs: f64,
     ) -> RedisResult<Option<(String, V)>> {
+        if keys.is_empty() {
+            return Ok(None);
+        }
         cmd("BRPOP")
             .arg_slice(keys)
             .arg(timeout_secs)
@@ -633,6 +701,11 @@ pub trait Commands: RedisConn + Sized {
         id: &str,
         fields: &[(F, V)],
     ) -> RedisResult<String> {
+        if fields.is_empty() {
+            return Err(RedisError::InvalidConfig(
+                "XADD requires at least one field-value pair".to_string(),
+            ));
+        }
         let mut c = cmd("XADD").arg(key).arg(id);
         for (f, v) in fields {
             c = c.arg(f).arg(v);

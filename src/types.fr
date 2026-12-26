@@ -553,14 +553,32 @@ pub struct StreamEntry {
 
 /// JSON wrapper enabling direct serialization/deserialization of `serde` structs as Redis strings
 /// (requires the `json` feature).
+///
+/// For fallible JSON serialization that returns [`RedisResult`] instead of panicking on
+/// unserializable values, prefer [`Json::try_to_string`] or [`crate::Commands::set_json`].
+///
+/// # Panics
+///
+/// [`ToRedisArgs::write_redis_args`] panics if `serde::Serialize` fails for the inner value
+/// (e.g. non-string map keys).
 #[cfg(feature = "json")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Json<T>(pub T);
 
 #[cfg(feature = "json")]
+impl<T: serde::Serialize> Json<T> {
+    /// Serializes the inner value to a JSON string, returning [`RedisError::Type`] on failure.
+    pub fn try_to_string(&self) -> RedisResult<String> {
+        json::to_string(&self.0).map_err(|e| RedisError::Type(format!("JSON encode error: {}", e)))
+    }
+}
+
+#[cfg(feature = "json")]
 impl<T: serde::Serialize> ToRedisArgs for Json<T> {
     fn write_redis_args(&self, out: &mut Vec<Vec<u8>>) {
-        let encoded = json::to_string(&self.0).unwrap_or_else(|_| "null".to_string());
+        let encoded = self.try_to_string().expect(
+            "Json<T> serialization failed; use Commands::set_json or Json::try_to_string for fallible serialization",
+        );
         out.push(encoded.into_bytes());
     }
 }

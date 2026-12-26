@@ -110,9 +110,15 @@ impl ConnectionInfo {
         let db = if path.is_empty() {
             0i64
         } else {
-            path.parse::<i64>().map_err(|_| {
+            let parsed_db = path.parse::<i64>().map_err(|_| {
                 RedisError::InvalidConfig(format!("invalid database index `{}`", path))
-            })?
+            })?;
+            if parsed_db < 0 {
+                return Err(RedisError::InvalidConfig(
+                    format!("database index `{}` must be non-negative", parsed_db),
+                ));
+            }
+            parsed_db
         };
 
         let mut protocol = Protocol::Resp2;

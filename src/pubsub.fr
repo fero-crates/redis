@@ -93,6 +93,33 @@ impl PubSub {
         self.send_raw(&cmd("PUNSUBSCRIBE").arg(pattern)).await
     }
 
+    /// Unsubscribes from all active channels (`UNSUBSCRIBE`).
+    pub async fn unsubscribe_all(&mut self) -> RedisResult<()> {
+        self.send_raw(&cmd("UNSUBSCRIBE")).await
+    }
+
+    /// Unsubscribes from all active glob patterns (`PUNSUBSCRIBE`).
+    pub async fn punsubscribe_all(&mut self) -> RedisResult<()> {
+        self.send_raw(&cmd("PUNSUBSCRIBE")).await
+    }
+
+    /// Subscribes to a Redis 7+ sharded channel (`SSUBSCRIBE <channel>`).
+    pub async fn ssubscribe<C: ToRedisArgs>(&mut self, channel: C) -> RedisResult<()> {
+        self.send_raw(&cmd("SSUBSCRIBE").arg(channel)).await
+    }
+
+    /// Unsubscribes from a Redis 7+ sharded channel (`SUNSUBSCRIBE <channel>`).
+    pub async fn sunsubscribe<C: ToRedisArgs>(&mut self, channel: C) -> RedisResult<()> {
+        self.send_raw(&cmd("SUNSUBSCRIBE").arg(channel)).await
+    }
+
+    /// Sends a keepalive `PING` frame on the Pub/Sub connection.
+    ///
+    /// The server's `pong` reply is transparently consumed by [`PubSub::next_message`].
+    pub async fn ping(&mut self) -> RedisResult<()> {
+        self.send_raw(&cmd("PING")).await
+    }
+
     /// Awaits the next published [`PubSubMessage`], transparently consuming subscription
     /// acknowledgement (`subscribe`/`unsubscribe`/`psubscribe`/`punsubscribe`) and `pong` frames.
     ///
@@ -128,7 +155,7 @@ impl PubSub {
 
 fn decode_pubsub_parts(kind: &str, mut data: Vec<Value>) -> RedisResult<Option<PubSubMessage>> {
     match kind {
-        "message" => {
+        "message" | "smessage" => {
             if data.len() < 2 {
                 return Err(RedisError::Protocol(
                     "malformed Pub/Sub message frame".to_string(),
@@ -158,7 +185,8 @@ fn decode_pubsub_parts(kind: &str, mut data: Vec<Value>) -> RedisResult<Option<P
             }))
         }
         // Subscription confirmations & keepalive pongs are skipped automatically.
-        "subscribe" | "unsubscribe" | "psubscribe" | "punsubscribe" | "pong" => Ok(None),
+        "subscribe" | "unsubscribe" | "psubscribe" | "punsubscribe" | "ssubscribe"
+        | "sunsubscribe" | "pong" => Ok(None),
         _ => Ok(None),
     }
 }

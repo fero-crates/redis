@@ -1,6 +1,6 @@
 [package]
 name = "redis"
-version = "0.1.0"
+version = "0.1.1"
 description = "Async Redis and Valkey client for Fero with RESP2/RESP3, TLS, pipelining, transactions, Lua scripts, Pub/Sub, multiplexing, connection pooling, and Redis Cluster"
 license = "MIT"
 repository = "https://github.com/fero-crates/redis"

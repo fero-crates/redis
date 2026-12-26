@@ -28,13 +28,15 @@ struct MockStore {
     scripts: HashSet<String>,
     subscribers: Vec<(String, bool, mpsc::UnboundedSender<Value>)>,
     required_password: Option<String>,
-    // Cluster settings
-    slot_ranges: Vec<(u16, u16, String)>,
+    // Cluster settings: (start, end, master, replicas)
+    slot_ranges: Vec<(u16, u16, String, Vec<String>)>,
     moved_overrides: HashMap<u16, String>,
     ask_overrides: HashMap<u16, String>,
     tryagain_once: HashSet<String>,
     seen_asking: bool,
+    seen_readonly: bool,
     watch_abort_next_exec: bool,
+    reply_delay: Option<Duration>,
 }
 
 impl MockStore {
@@ -54,7 +56,9 @@ impl MockStore {
             ask_overrides: HashMap::new(),
             tryagain_once: HashSet::new(),
             seen_asking: false,
+            seen_readonly: false,
             watch_abort_next_exec: false,
+            reply_delay: None,
         }
     }
 }
@@ -228,6 +232,11 @@ async fn handle_mock_client(mut stream: TcpStream, store: Arc<StdMutex<MockStore
             }
         }
 
+        let delay = { store.lock().unwrap().reply_delay };
+        if let Some(d) = delay {
+            std::time::sleep(d).await;
+        }
+
         let reply = if cmd_name == "HELLO" {
             resp3 = args.get(1).map(|s| s.as_str()) == Some("3");
             if let Some(auth_pos) = args.iter().position(|a| a.eq_ignore_ascii_case("AUTH")) {
@@ -351,6 +360,10 @@ fn exec_single_cmd(
     match cmd_name.as_str() {
         "PING" => Value::SimpleString("PONG".to_string()),
         "ECHO" => Value::BulkString(args[1].as_bytes().to_vec()),
+        "READONLY" => {
+            st.seen_readonly = true;
+            Value::SimpleString("OK".to_string())
+        }
         "SELECT" | "CLIENT" | "WATCH" | "UNWATCH" => Value::SimpleString("OK".to_string()),
         "DBSIZE" => Value::Int(st.strings.len() as i64),
         "FLUSHDB" => {
@@ -735,20 +748,30 @@ fn exec_single_cmd(
         "CLUSTER" => {
             if args.get(1).map(|s| s.to_ascii_uppercase()).as_deref() == Some("SLOTS") {
                 let mut arr = Vec::new();
-                for (start, end, hp) in &st.slot_ranges {
+                for (start, end, hp, reps) in &st.slot_ranges {
                     let parts: Vec<&str> = hp.split(':').collect();
                     let host = parts[0];
                     let port: i64 = parts[1].parse().unwrap();
-                    arr.push(Value::Array(
-                        vec![
+                    let mut entry = vec![
                         Value::Int(*start as i64),
                         Value::Int(*end as i64),
                         Value::Array(vec![
                             Value::BulkString(host.as_bytes().to_vec()),
                             Value::Int(port),
                         ]),
-                    ],
-                    ));
+                    ];
+                    for rep in reps {
+                        let rparts: Vec<&str> = rep.split(':').collect();
+                        let rhost = rparts[0];
+                        let rport: i64 = rparts[1].parse().unwrap();
+                        entry.push(Value::Array(
+                            vec![
+                            Value::BulkString(rhost.as_bytes().to_vec()),
+                            Value::Int(rport),
+                        ],
+                        ));
+                    }
+                    arr.push(Value::Array(entry));
                 }
                 Value::Array(arr)
             } else {
@@ -995,7 +1018,10 @@ async fn redis_cluster_routing_moved_ask_tryagain_and_pipelines() {
     let (hp_b, port_b) = start_mock_server(store_b.clone()).await;
 
     // Shard A owns [0..=8191], Shard B owns [8192..=16383].
-    let topology = vec![(0u16, 8191u16, hp_a), (8192u16, 16383u16, hp_b.clone())];
+    let topology = vec![
+        (0u16, 8191u16, hp_a, Vec::new()),
+        (8192u16, 16383u16, hp_b.clone(), Vec::new()),
+    ];
     store_a.lock().unwrap().slot_ranges = topology.clone();
     store_b.lock().unwrap().slot_ranges = topology;
 
@@ -1052,6 +1078,9 @@ async fn redis_cluster_routing_moved_ask_tryagain_and_pipelines() {
         .insert(key_a.clone(), "moved_to_b".to_string());
     assert_eq!(conn.get::<_, String>(key_a.as_str()).await.unwrap(), "moved_to_b");
     store_a.lock().unwrap().moved_overrides.remove(&slot_a);
+    // Verify MOVED updated the local slot map without overwriting it with stale CLUSTER SLOTS:
+    // even with moved_overrides cleared on Shard A, key_a still routes straight to Shard B.
+    assert_eq!(conn.get::<_, String>(key_a.as_str()).await.unwrap(), "moved_to_b");
 
     // 3. ASK redirect: migrating key on Shard A redirects temporarily with ASKING to Shard B
     let mut ask_key = String::new();
@@ -1099,6 +1128,127 @@ async fn redis_cluster_routing_moved_ask_tryagain_and_pipelines() {
         .await
         .unwrap();
     assert_eq!(multi_res.len(), 2);
+    assert_eq!(multi_res[0].as_str(), Some("on_a"));
+    assert_eq!(multi_res[1].as_str(), Some("on_b"));
+
+    // 6. Cross-slot atomic MULTI/EXEC pipeline must be rejected with CROSSSLOT error
+    let cross_err = pipe()
+        .atomic()
+        .set(key_a.as_str(), "x")
+        .set(key_b.as_str(), "y")
+        .query_atomic(&mut conn)
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(cross_err, RedisError::Cluster(_)));
+}
+
+#[test]
+async fn cluster_replica_reads_and_empty_host_fallback() {
+    let store_primary = Arc::new(StdMutex::new(MockStore::new()));
+    let store_replica = Arc::new(StdMutex::new(MockStore::new()));
+
+    let (_hp_p, port_p) = start_mock_server(store_primary.clone()).await;
+    let (_hp_r, port_r) = start_mock_server(store_replica.clone()).await;
+
+    // Use empty host "" in CLUSTER SLOTS to verify fallback to queried node's host ("127.0.0.1").
+    let empty_host_primary = format!(":{}", port_p);
+    let empty_host_replica = format!(":{}", port_r);
+    let topo = vec![(
+        0u16,
+        16383u16,
+        empty_host_primary,
+        vec![empty_host_replica],
+    )];
+    store_primary.lock().unwrap().slot_ranges = topo.clone();
+    store_replica.lock().unwrap().slot_ranges = topo;
+
+    store_replica
+        .lock()
+        .unwrap()
+        .strings
+        .insert("ro_key".to_string(), "from_replica".to_string());
+
+    let seed = format!("redis://127.0.0.1:{}/", port_p);
+    let cluster = ClusterClient::with_config(
+        &[seed.as_str()],
+        ClusterConfig {
+            max_retries: 4,
+            retry_delay: Duration::from_millis(5),
+            read_from_replicas: true,
+        },
+    )
+    .unwrap();
+    let mut conn = cluster.get_connection().await.unwrap();
+
+    // Writes still go to primary
+    conn.set("rw_key", "on_primary").await.unwrap();
+    assert_eq!(
+        store_primary.lock().unwrap().strings.get("rw_key").map(|s| s.as_str()),
+        Some("on_primary")
+    );
+    assert!(!store_replica.lock().unwrap().strings.contains_key("rw_key"));
+
+    // Read-only commands go to replica after sending READONLY
+    let got: String = conn.get("ro_key").await.unwrap();
+    assert_eq!(got, "from_replica");
+    assert!(store_replica.lock().unwrap().seen_readonly);
+}
+
+#[test]
+async fn connection_poisoning_pool_cancel_safety_and_empty_slices() {
+    let store = Arc::new(StdMutex::new(MockStore::new()));
+    let (_hp, port) = start_mock_server(store.clone()).await;
+
+    // 1. Standalone Connection becomes poisoned after response_timeout so it never returns stale
+    //    out-of-sync replies.
+    let timeout_url = format!("redis://127.0.0.1:{}/?timeout_ms=40", port);
+    let client = Client::open(timeout_url.as_str()).unwrap();
+    let mut conn = client.get_connection().await.unwrap();
+    assert!(!conn.is_poisoned());
+
+    store.lock().unwrap().reply_delay = Some(Duration::from_millis(120));
+    let timeout_err = conn.ping().await.err().unwrap();
+    assert!(matches!(timeout_err, RedisError::Timeout(_)));
+    assert!(conn.is_poisoned());
+
+    store.lock().unwrap().reply_delay = None;
+    let second_err = conn.ping().await.err().unwrap();
+    assert!(matches!(second_err, RedisError::Closed(_)));
+
+    // 2. Cancelling Pool::get() during test_on_checkout PING does NOT leak semaphore permits.
+    let pool_client = Client::open(format!("redis://127.0.0.1:{}/", port).as_str()).unwrap();
+    let pool = pool_client.pool(PoolConfig {
+        max_size: 1,
+        wait_timeout: Some(Duration::from_millis(200)),
+        test_on_checkout: true,
+    });
+    // Populate 1 idle connection.
+    {
+        let mut pc = pool.get().await.unwrap();
+        assert_eq!(pc.ping().await.unwrap(), "PONG");
+    }
+    assert_eq!(pool.idle_count(), 1);
+
+    // Delay PING so external timeout cancels Pool::get() mid-checkout.
+    store.lock().unwrap().reply_delay = Some(Duration::from_millis(150));
+    let cancelled = std::time::timeout(Duration::from_millis(30), pool.get()).await;
+    assert!(cancelled.is_err());
+
+    // After delay clears, permit MUST have been released so pool.get() succeeds immediately!
+    store.lock().unwrap().reply_delay = None;
+    let mut pc2 = pool.get().await.unwrap();
+    assert_eq!(pc2.ping().await.unwrap(), "PONG");
+
+    // 3. Empty slice command guards never emit malformed zero-arg Redis commands.
+    let empty_keys: [&str; 0] = [];
+    let empty_pairs: [(&str, &str); 0] = [];
+    assert_eq!(pc2.mget::<&str, Option<String>>(&empty_keys).await.unwrap(), Vec::new());
+    pc2.mset(&empty_pairs).await.unwrap();
+    assert_eq!(pc2.hset_multiple("h_empty", &empty_pairs).await.unwrap(), 0);
+    pc2.watch(&empty_keys).await.unwrap();
+    assert_eq!(pc2.blpop::<&str, String>(&empty_keys, 1.0).await.unwrap(), None);
+    assert!(pc2.xadd("s_empty", "*", &empty_pairs).await.is_err());
 }
 
 #[test]
@@ -1137,6 +1287,32 @@ fn config_url_parsing_and_error_kinds() {
         .arg("mykey")
         .arg("arg1");
     assert_eq!(c.routing_key(), Some(b"mykey"));
+
+    assert_eq!(
+        cmd("BITOP").arg("AND").arg("dest").arg("k1").routing_key(),
+        Some(b"dest")
+    );
+    assert_eq!(
+        cmd("MEMORY").arg("USAGE").arg("mykey").routing_key(),
+        Some(b"mykey")
+    );
+    assert_eq!(
+        cmd("OBJECT").arg("ENCODING").arg("mykey").routing_key(),
+        Some(b"mykey")
+    );
+    assert_eq!(
+        cmd("MIGRATE")
+            .arg("127.0.0.1")
+            .arg(6379)
+            .arg("mkey")
+            .routing_key(),
+        Some(b"mkey")
+    );
+    assert!(cmd("GET").arg("k").is_readonly());
+    assert!(!cmd("SET").arg("k").arg("v").is_readonly());
+
+    // Negative db index is rejected cleanly.
+    assert!(ConnectionInfo::parse("redis://127.0.0.1:6379/-1").is_err());
 }
 
 #[cfg(feature = "json")]
@@ -1163,4 +1339,11 @@ async fn json_wrapper_roundtrip() {
     conn.set("profile:7", Json(p.clone())).await.unwrap();
     let got: Json<Profile> = conn.get("profile:7").await.unwrap();
     assert_eq!(got.0, p);
+
+    // Fallible Commands::set_json / get_json helpers
+    conn.set_json_ex("profile:8", &p, 60).await.unwrap();
+    let got2: Option<Profile> = conn.get_json("profile:8").await.unwrap();
+    assert_eq!(got2, Some(p));
+    let missing: Option<Profile> = conn.get_json("profile:missing").await.unwrap();
+    assert_eq!(missing, None);
 }

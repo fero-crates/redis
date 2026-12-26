@@ -140,11 +140,76 @@ impl Cmd {
                 }
                 None
             }
-            // XGROUP <subcmd> <key> ...
-            "XGROUP" => self.args.get(2).map(|b| b.as_slice()),
+            // XGROUP <subcmd> <key>, BITOP <op> <destkey>, OBJECT <subcmd> <key>,
+            // MEMORY <subcmd> <key>, SINTERCARD / ZINTER / ZUNION / ZDIFF / ZINTERCARD <numkeys>
+            // <key1>
+            "XGROUP" | "BITOP" | "OBJECT" | "MEMORY" | "SINTERCARD" | "ZINTER" | "ZUNION"
+            | "ZDIFF" | "ZINTERCARD" => self.args.get(2).map(|b| b.as_slice()),
+            // MIGRATE <host> <port> <key|""> ...
+            "MIGRATE" => self
+                .args
+                .get(3)
+                .filter(|b| !b.is_empty())
+                .map(|b| b.as_slice()),
             // Standard Redis commands: first argument after command name is the key.
             _ => self.args.get(1).map(|b| b.as_slice()),
         }
+    }
+
+    /// Returns `true` if this command is a read-only data query that can safely be routed to a
+    /// Redis Cluster replica when [`crate::ClusterConfig::read_from_replicas`] is enabled.
+    pub fn is_readonly(&self) -> bool {
+        let Some(name) = self.command_name() else {
+            return false;
+        };
+        let upper = name.to_ascii_uppercase();
+        matches!(
+            upper.as_str(),
+            "GET"
+                | "MGET"
+                | "STRLEN"
+                | "GETRANGE"
+                | "GETBIT"
+                | "BITCOUNT"
+                | "BITPOS"
+                | "EXISTS"
+                | "TTL"
+                | "PTTL"
+                | "TYPE"
+                | "HGET"
+                | "HMGET"
+                | "HGETALL"
+                | "HKEYS"
+                | "HVALS"
+                | "HLEN"
+                | "HEXISTS"
+                | "LRANGE"
+                | "LLEN"
+                | "LINDEX"
+                | "SMEMBERS"
+                | "SISMEMBER"
+                | "SMISMEMBER"
+                | "SCARD"
+                | "ZRANGE"
+                | "ZREVRANGE"
+                | "ZRANGEBYSCORE"
+                | "ZREVRANGEBYSCORE"
+                | "ZSCORE"
+                | "ZRANK"
+                | "ZREVRANK"
+                | "ZCARD"
+                | "ZCOUNT"
+                | "XRANGE"
+                | "XREVRANGE"
+                | "XLEN"
+                | "PFCOUNT"
+                | "EVAL_RO"
+                | "EVALSHA_RO"
+                | "GEOPOS"
+                | "GEODIST"
+                | "GEOHASH"
+                | "GEOSEARCH"
+        )
     }
 
     /// Executes this command on `conn` and converts the reply into `T`.
