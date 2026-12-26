@@ -1,0 +1,176 @@
+//! Pure-Fero SHA-1 (for Lua `EVALSHA` script digests) and CRC16-CCITT/XMODEM (for Redis Cluster
+//! 16,384 hash slots).
+
+/// Total number of hash slots in a Redis Cluster (`16384`).
+pub const CLUSTER_SLOTS: u16 = 16384;
+
+/// Computes the CRC16-CCITT (XMODEM, polynomial `0x1021`, initial value `0x0000`) checksum
+/// used by Redis Cluster to map keys to hash slots.
+pub fn crc16(data: &[u8]) -> u16 {
+    let mut crc: u16 = 0;
+    for &byte in data {
+        crc ^= (byte as u16) << 8;
+        for _ in 0..8 {
+            if (crc & 0x8000) != 0 {
+                crc = (crc << 1) ^ 0x1021;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    crc
+}
+
+/// Extracts the Redis Cluster hash tag from `key` if a non-empty `{tag}` substring is present,
+/// otherwise returns the entire `key`.
+///
+/// Follows the Redis Cluster specification:
+/// - Find the first `{` (`s`).
+/// - Find the first `}` after `s` (`e`).
+/// - If `e > s + 1`, hash `key[s + 1..e]`; otherwise hash all of `key`.
+pub fn hash_tag(key: &[u8]) -> &[u8] {
+    let mut i = 0usize;
+    while i < key.len() {
+        if key[i] == b'{' {
+            let mut j = i + 1;
+            while j < key.len() {
+                if key[j] == b'}' {
+                    if j > i + 1 {
+                        return &key[i + 1..j];
+                    }
+                    return key;
+                }
+                j += 1;
+            }
+            return key;
+        }
+        i += 1;
+    }
+    key
+}
+
+/// Computes the Redis Cluster hash slot (`0..16384`) for `key`, respecting `{hash_tag}` rules.
+///
+/// # Examples
+///
+/// ```fero
+/// use redis::cluster::key_slot;
+///
+/// assert_eq!(key_slot(b"123456789"), 12739);
+/// assert_eq!(key_slot(b"{user:42}:profile"), key_slot(b"{user:42}:settings"));
+/// ```
+pub fn key_slot(key: &[u8]) -> u16 {
+    crc16(hash_tag(key)) & (CLUSTER_SLOTS - 1)
+}
+
+/// Computes the lowercase 40-character hexadecimal SHA-1 digest of `data` (used by `Script` for
+/// `EVALSHA`).
+pub(crate) fn sha1_hex(data: &[u8]) -> String {
+    let mut h0: u32 = 0x67452301;
+    let mut h1: u32 = 0xEFCDAB89;
+    let mut h2: u32 = 0x98BADCFE;
+    let mut h3: u32 = 0x10325476;
+    let mut h4: u32 = 0xC3D2E1F0;
+
+    let bit_len = (data.len() as u64) * 8;
+    let mut padded = Vec::with_capacity(data.len() + 72);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 80];
+    let mut offset = 0usize;
+    while offset < padded.len() {
+        for i in 0..16 {
+            let j = offset + i * 4;
+            w[i] = ((padded[j] as u32) << 24)
+                | ((padded[j + 1] as u32) << 16)
+                | ((padded[j + 2] as u32) << 8)
+                | (padded[j + 3] as u32);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+
+        let mut a = h0;
+        let mut b = h1;
+        let mut c = h2;
+        let mut d = h3;
+        let mut e = h4;
+
+        for i in 0..80 {
+            let (f, k) = if i < 20 {
+                ((b & c) | ((!b) & d), 0x5A827999u32)
+            } else if i < 40 {
+                (b ^ c ^ d, 0x6ED9EBA1u32)
+            } else if i < 60 {
+                ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32)
+            } else {
+                (b ^ c ^ d, 0xCA62C1D6u32)
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(w[i]);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+
+        offset += 64;
+    }
+
+    const HEX: &[u8] = b"0123456789abcdef";
+    let mut out = String::with_capacity(40);
+    for word in [h0, h1, h2, h3, h4] {
+        for shift in [28, 24, 20, 16, 12, 8, 4, 0] {
+            let nib = ((word >> shift) & 0x0f) as usize;
+            out.push(HEX[nib] as char);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crc16_and_hash_tags() {
+        // Standard CRC16-XMODEM check value for "123456789" is 0x31C3 (12739).
+        assert_eq!(crc16(b"123456789"), 0x31C3);
+        assert_eq!(key_slot(b"123456789"), 0x31C3 & 0x3FFF);
+        assert_eq!(hash_tag(b"{user1000}.following"), b"user1000");
+        assert_eq!(hash_tag(b"foo{}{bar}"), b"foo{}{bar}");
+        assert_eq!(hash_tag(b"foo{{bar}}zap"), b"{bar");
+        assert_eq!(hash_tag(b"foo{bar}{zap}"), b"bar");
+        assert_eq!(hash_tag(b"no_tag"), b"no_tag");
+        assert_eq!(hash_tag(b"unclosed{tag"), b"unclosed{tag");
+    }
+
+    #[test]
+    fn sha1_standard_vectors() {
+        assert_eq!(sha1_hex(b""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+        assert_eq!(
+            sha1_hex(b"abc"),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+        assert_eq!(
+            sha1_hex(b"return redis.call('GET', KEYS[1])"),
+            "d3c21d0c2b9ca22f82737626a27bcaf5d288f99f"
+        );
+    }
+}

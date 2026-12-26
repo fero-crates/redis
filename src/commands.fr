@@ -1,0 +1,779 @@
+//! High-level strongly typed Redis command methods available on every [`RedisConn`].
+
+use crate::{
+    cmd::{RedisConn, cmd},
+    error::{RedisError, RedisResult},
+    resp::Value,
+    types::{
+        ExistenceCheck, FromRedisValue, ScanPage, SetExpiry, SetOptions, StreamEntry, ToRedisArgs,
+    },
+};
+
+/// High-level async Redis commands automatically implemented for every [`RedisConn`]
+/// ([`crate::Connection`], [`crate::MultiplexedConnection`], [`crate::PooledConnection`],
+/// and [`crate::cluster::ClusterConnection`]).
+pub trait Commands: RedisConn + Sized {
+    // -----------------------------------------------------------------------
+    // Server & Connection
+    // -----------------------------------------------------------------------
+
+    /// Sends `PING` and returns the server reply (usually `"PONG"`).
+    async fn ping(&mut self) -> RedisResult<String> {
+        cmd("PING").query(self).await
+    }
+
+    /// Sends `ECHO <message>` and returns the echoed string.
+    async fn echo<M: ToRedisArgs>(&mut self, message: M) -> RedisResult<String> {
+        cmd("ECHO").arg(message).query(self).await
+    }
+
+    /// Returns the number of keys in the currently selected database (`DBSIZE`).
+    async fn dbsize(&mut self) -> RedisResult<u64> {
+        cmd("DBSIZE").query(self).await
+    }
+
+    /// Deletes all keys in the currently selected database (`FLUSHDB`).
+    async fn flushdb(&mut self) -> RedisResult<()> {
+        cmd("FLUSHDB").exec(self).await
+    }
+
+    /// Returns server statistics (`INFO` or `INFO <section>`).
+    async fn info(&mut self, section: Option<&str>) -> RedisResult<String> {
+        let mut c = cmd("INFO");
+        if let Some(s) = section {
+            c = c.arg(s);
+        }
+        c.query(self).await
+    }
+
+    // -----------------------------------------------------------------------
+    // Strings
+    // -----------------------------------------------------------------------
+
+    /// Gets the value of `key` (`GET`).
+    async fn get<K: ToRedisArgs, V: FromRedisValue>(&mut self, key: K) -> RedisResult<V> {
+        cmd("GET").arg(key).query(self).await
+    }
+
+    /// Sets `key` to `value` (`SET`).
+    async fn set<K: ToRedisArgs, V: ToRedisArgs>(&mut self, key: K, value: V) -> RedisResult<()> {
+        cmd("SET").arg(key).arg(value).exec(self).await
+    }
+
+    /// Sets `key` to `value` with an expiration in seconds (`SET ... EX`).
+    async fn set_ex<K: ToRedisArgs, V: ToRedisArgs>(
+        &mut self,
+        key: K,
+        value: V,
+        seconds: u64,
+    ) -> RedisResult<()> {
+        cmd("SET")
+            .arg(key)
+            .arg(value)
+            .arg("EX")
+            .arg(seconds)
+            .exec(self)
+            .await
+    }
+
+    /// Sets `key` to `value` with an expiration in milliseconds (`SET ... PX`).
+    async fn set_px<K: ToRedisArgs, V: ToRedisArgs>(
+        &mut self,
+        key: K,
+        value: V,
+        millis: u64,
+    ) -> RedisResult<()> {
+        cmd("SET")
+            .arg(key)
+            .arg(value)
+            .arg("PX")
+            .arg(millis)
+            .exec(self)
+            .await
+    }
+
+    /// Sets `key` to `value` only if `key` does not already exist (`SET ... NX`), returning
+    /// `true` if set.
+    async fn set_nx<K: ToRedisArgs, V: ToRedisArgs>(
+        &mut self,
+        key: K,
+        value: V,
+    ) -> RedisResult<bool> {
+        let val = self
+            .send_cmd(&cmd("SET").arg(key).arg(value).arg("NX"))
+            .await?
+            .into_result()?;
+        Ok(!val.is_nil())
+    }
+
+    /// Executes `SET` with full [`SetOptions`] (`EX`, `PX`, `EXAT`, `PXAT`, `KEEPTTL`, `NX`,
+    /// `XX`, `GET`).
+    async fn set_options<K: ToRedisArgs, V: ToRedisArgs, R: FromRedisValue>(
+        &mut self,
+        key: K,
+        value: V,
+        options: SetOptions,
+    ) -> RedisResult<R> {
+        let mut c = cmd("SET").arg(key).arg(value);
+        if let Some(cond) = options.condition {
+            match cond {
+                ExistenceCheck::Nx => c = c.arg("NX"),
+                ExistenceCheck::Xx => c = c.arg("XX"),
+            }
+        }
+        if options.get {
+            c = c.arg("GET");
+        }
+        if let Some(exp) = options.expiry {
+            match exp {
+                SetExpiry::Ex(s) => c = c.arg("EX").arg(s),
+                SetExpiry::Px(ms) => c = c.arg("PX").arg(ms),
+                SetExpiry::ExAt(s) => c = c.arg("EXAT").arg(s),
+                SetExpiry::PxAt(ms) => c = c.arg("PXAT").arg(ms),
+                SetExpiry::KeepTtl => c = c.arg("KEEPTTL"),
+            }
+        }
+        c.query(self).await
+    }
+
+    /// Gets the value of `key` and deletes it atomically (`GETDEL`).
+    async fn getdel<K: ToRedisArgs, V: FromRedisValue>(&mut self, key: K) -> RedisResult<V> {
+        cmd("GETDEL").arg(key).query(self).await
+    }
+
+    /// Gets multiple keys in one request (`MGET`).
+    async fn mget<K: ToRedisArgs, V: FromRedisValue>(&mut self, keys: &[K]) -> RedisResult<Vec<V>> {
+        cmd("MGET").arg_slice(keys).query(self).await
+    }
+
+    /// Sets multiple `(key, value)` pairs atomically (`MSET`).
+    async fn mset<K: ToRedisArgs, V: ToRedisArgs>(&mut self, items: &[(K, V)]) -> RedisResult<()> {
+        let mut c = cmd("MSET");
+        for (k, v) in items {
+            c = c.arg(k).arg(v);
+        }
+        c.exec(self).await
+    }
+
+    /// Increments the integer value of `key` by `delta` (`INCRBY`).
+    async fn incr<K: ToRedisArgs>(&mut self, key: K, delta: i64) -> RedisResult<i64> {
+        cmd("INCRBY").arg(key).arg(delta).query(self).await
+    }
+
+    /// Increments the floating-point value of `key` by `delta` (`INCRBYFLOAT`).
+    async fn incr_float<K: ToRedisArgs>(&mut self, key: K, delta: f64) -> RedisResult<f64> {
+        cmd("INCRBYFLOAT").arg(key).arg(delta).query(self).await
+    }
+
+    /// Decrements the integer value of `key` by `delta` (`DECRBY`).
+    async fn decr<K: ToRedisArgs>(&mut self, key: K, delta: i64) -> RedisResult<i64> {
+        cmd("DECRBY").arg(key).arg(delta).query(self).await
+    }
+
+    /// Appends `value` to the string stored at `key`, returning the new byte length (`APPEND`).
+    async fn append<K: ToRedisArgs, V: ToRedisArgs>(
+        &mut self,
+        key: K,
+        value: V,
+    ) -> RedisResult<usize> {
+        cmd("APPEND").arg(key).arg(value).query(self).await
+    }
+
+    /// Returns the byte length of the string stored at `key` (`STRLEN`).
+    async fn strlen<K: ToRedisArgs>(&mut self, key: K) -> RedisResult<usize> {
+        cmd("STRLEN").arg(key).query(self).await
+    }
+
+    // -----------------------------------------------------------------------
+    // Keys & Expiration
+    // -----------------------------------------------------------------------
+
+    /// Deletes a single key, returning the number of keys removed (`DEL`).
+    async fn del<K: ToRedisArgs>(&mut self, key: K) -> RedisResult<usize> {
+        cmd("DEL").arg(key).query(self).await
+    }
+
+    /// Deletes multiple keys, returning the number of keys removed (`DEL`).
+    async fn del_many<K: ToRedisArgs>(&mut self, keys: &[K]) -> RedisResult<usize> {
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        cmd("DEL").arg_slice(keys).query(self).await
+    }
+
+    /// Asynchronously unlinks a key (`UNLINK`).
+    async fn unlink<K: ToRedisArgs>(&mut self, key: K) -> RedisResult<usize> {
+        cmd("UNLINK").arg(key).query(self).await
+    }
+
+    /// Returns `true` if `key` exists (`EXISTS`).
+    async fn exists<K: ToRedisArgs>(&mut self, key: K) -> RedisResult<bool> {
+        let n: usize = cmd("EXISTS").arg(key).query(self).await?;
+        Ok(n > 0)
+    }
+
+    /// Sets a timeout on `key` in seconds (`EXPIRE`), returning `true` if set.
+    async fn expire<K: ToRedisArgs>(&mut self, key: K, seconds: i64) -> RedisResult<bool> {
+        cmd("EXPIRE").arg(key).arg(seconds).query(self).await
+    }
+
+    /// Sets a timeout on `key` in milliseconds (`PEXPIRE`), returning `true` if set.
+    async fn pexpire<K: ToRedisArgs>(&mut self, key: K, millis: i64) -> RedisResult<bool> {
+        cmd("PEXPIRE").arg(key).arg(millis).query(self).await
+    }
+
+    /// Removes any expiration on `key` (`PERSIST`), returning `true` if removed.
+    async fn persist<K: ToRedisArgs>(&mut self, key: K) -> RedisResult<bool> {
+        cmd("PERSIST").arg(key).query(self).await
+    }
+
+    /// Returns remaining time-to-live in seconds (`TTL`; `-1` no expiry, `-2` missing).
+    async fn ttl<K: ToRedisArgs>(&mut self, key: K) -> RedisResult<i64> {
+        cmd("TTL").arg(key).query(self).await
+    }
+
+    /// Returns remaining time-to-live in milliseconds (`PTTL`).
+    async fn pttl<K: ToRedisArgs>(&mut self, key: K) -> RedisResult<i64> {
+        cmd("PTTL").arg(key).query(self).await
+    }
+
+    /// Returns the Redis data type stored at `key` (`TYPE`).
+    async fn key_type<K: ToRedisArgs>(&mut self, key: K) -> RedisResult<String> {
+        cmd("TYPE").arg(key).query(self).await
+    }
+
+    /// Renames `key` to `new_key` (`RENAME`).
+    async fn rename<K: ToRedisArgs, N: ToRedisArgs>(
+        &mut self,
+        key: K,
+        new_key: N,
+    ) -> RedisResult<()> {
+        cmd("RENAME").arg(key).arg(new_key).exec(self).await
+    }
+
+    /// Returns all keys matching `pattern` (`KEYS`).
+    async fn keys<P: ToRedisArgs>(&mut self, pattern: P) -> RedisResult<Vec<String>> {
+        cmd("KEYS").arg(pattern).query(self).await
+    }
+
+    /// Incrementally iterates the keyspace (`SCAN <cursor> [MATCH pattern] [COUNT count]`).
+    async fn scan(
+        &mut self,
+        cursor: u64,
+        pattern: Option<&str>,
+        count: Option<usize>,
+    ) -> RedisResult<ScanPage<String>> {
+        let mut c = cmd("SCAN").arg(cursor);
+        if let Some(p) = pattern {
+            c = c.arg("MATCH").arg(p);
+        }
+        if let Some(n) = count {
+            c = c.arg("COUNT").arg(n);
+        }
+        let (next_cursor, items): (u64, Vec<String>) = c.query(self).await?;
+        Ok(ScanPage {
+            cursor: next_cursor,
+            items,
+        })
+    }
+
+    /// Watches `keys` for optimistic locking prior to an atomic `MULTI`/`EXEC` transaction.
+    async fn watch<K: ToRedisArgs>(&mut self, keys: &[K]) -> RedisResult<()> {
+        cmd("WATCH").arg_slice(keys).exec(self).await
+    }
+
+    /// Flushes all previously watched keys (`UNWATCH`).
+    async fn unwatch(&mut self) -> RedisResult<()> {
+        cmd("UNWATCH").exec(self).await
+    }
+
+    // -----------------------------------------------------------------------
+    // Hashes
+    // -----------------------------------------------------------------------
+
+    /// Gets the value of `field` in hash `key` (`HGET`).
+    async fn hget<K: ToRedisArgs, F: ToRedisArgs, V: FromRedisValue>(
+        &mut self,
+        key: K,
+        field: F,
+    ) -> RedisResult<V> {
+        cmd("HGET").arg(key).arg(field).query(self).await
+    }
+
+    /// Sets `field` in hash `key` to `value`, returning number of new fields added (`HSET`).
+    async fn hset<K: ToRedisArgs, F: ToRedisArgs, V: ToRedisArgs>(
+        &mut self,
+        key: K,
+        field: F,
+        value: V,
+    ) -> RedisResult<usize> {
+        cmd("HSET").arg(key).arg(field).arg(value).query(self).await
+    }
+
+    /// Sets multiple `(field, value)` pairs in hash `key` (`HSET`).
+    async fn hset_multiple<K: ToRedisArgs, F: ToRedisArgs, V: ToRedisArgs>(
+        &mut self,
+        key: K,
+        items: &[(F, V)],
+    ) -> RedisResult<usize> {
+        let mut c = cmd("HSET").arg(key);
+        for (f, v) in items {
+            c = c.arg(f).arg(v);
+        }
+        c.query(self).await
+    }
+
+    /// Sets `field` in hash `key` only if it does not exist (`HSETNX`).
+    async fn hset_nx<K: ToRedisArgs, F: ToRedisArgs, V: ToRedisArgs>(
+        &mut self,
+        key: K,
+        field: F,
+        value: V,
+    ) -> RedisResult<bool> {
+        cmd("HSETNX")
+            .arg(key)
+            .arg(field)
+            .arg(value)
+            .query(self)
+            .await
+    }
+
+    /// Deletes `field` from hash `key`, returning the number of fields removed (`HDEL`).
+    async fn hdel<K: ToRedisArgs, F: ToRedisArgs>(
+        &mut self,
+        key: K,
+        field: F,
+    ) -> RedisResult<usize> {
+        cmd("HDEL").arg(key).arg(field).query(self).await
+    }
+
+    /// Returns `true` if `field` exists in hash `key` (`HEXISTS`).
+    async fn hexists<K: ToRedisArgs, F: ToRedisArgs>(
+        &mut self,
+        key: K,
+        field: F,
+    ) -> RedisResult<bool> {
+        cmd("HEXISTS").arg(key).arg(field).query(self).await
+    }
+
+    /// Returns the number of fields in hash `key` (`HLEN`).
+    async fn hlen<K: ToRedisArgs>(&mut self, key: K) -> RedisResult<usize> {
+        cmd("HLEN").arg(key).query(self).await
+    }
+
+    /// Returns all fields and values of hash `key` (`HGETALL`).
+    async fn hgetall<K: ToRedisArgs, V: FromRedisValue>(&mut self, key: K) -> RedisResult<V> {
+        cmd("HGETALL").arg(key).query(self).await
+    }
+
+    /// Returns all field names of hash `key` (`HKEYS`).
+    async fn hkeys<K: ToRedisArgs, F: FromRedisValue>(&mut self, key: K) -> RedisResult<Vec<F>> {
+        cmd("HKEYS").arg(key).query(self).await
+    }
+
+    /// Returns all values of hash `key` (`HVALS`).
+    async fn hvals<K: ToRedisArgs, V: FromRedisValue>(&mut self, key: K) -> RedisResult<Vec<V>> {
+        cmd("HVALS").arg(key).query(self).await
+    }
+
+    /// Increments the integer value of `field` in hash `key` by `delta` (`HINCRBY`).
+    async fn hincr<K: ToRedisArgs, F: ToRedisArgs>(
+        &mut self,
+        key: K,
+        field: F,
+        delta: i64,
+    ) -> RedisResult<i64> {
+        cmd("HINCRBY")
+            .arg(key)
+            .arg(field)
+            .arg(delta)
+            .query(self)
+            .await
+    }
+
+    // -----------------------------------------------------------------------
+    // Lists
+    // -----------------------------------------------------------------------
+
+    /// Prepends `value` to list `key`, returning the new length (`LPUSH`).
+    async fn lpush<K: ToRedisArgs, V: ToRedisArgs>(
+        &mut self,
+        key: K,
+        value: V,
+    ) -> RedisResult<usize> {
+        cmd("LPUSH").arg(key).arg(value).query(self).await
+    }
+
+    /// Appends `value` to list `key`, returning the new length (`RPUSH`).
+    async fn rpush<K: ToRedisArgs, V: ToRedisArgs>(
+        &mut self,
+        key: K,
+        value: V,
+    ) -> RedisResult<usize> {
+        cmd("RPUSH").arg(key).arg(value).query(self).await
+    }
+
+    /// Removes and returns the first element of list `key` (`LPOP`).
+    async fn lpop<K: ToRedisArgs, V: FromRedisValue>(&mut self, key: K) -> RedisResult<V> {
+        cmd("LPOP").arg(key).query(self).await
+    }
+
+    /// Removes and returns the last element of list `key` (`RPOP`).
+    async fn rpop<K: ToRedisArgs, V: FromRedisValue>(&mut self, key: K) -> RedisResult<V> {
+        cmd("RPOP").arg(key).query(self).await
+    }
+
+    /// Blocking pop from the head of the first non-empty list in `keys` (`BLPOP`).
+    async fn blpop<K: ToRedisArgs, V: FromRedisValue>(
+        &mut self,
+        keys: &[K],
+        timeout_secs: f64,
+    ) -> RedisResult<Option<(String, V)>> {
+        cmd("BLPOP")
+            .arg_slice(keys)
+            .arg(timeout_secs)
+            .query(self)
+            .await
+    }
+
+    /// Blocking pop from the tail of the first non-empty list in `keys` (`BRPOP`).
+    async fn brpop<K: ToRedisArgs, V: FromRedisValue>(
+        &mut self,
+        keys: &[K],
+        timeout_secs: f64,
+    ) -> RedisResult<Option<(String, V)>> {
+        cmd("BRPOP")
+            .arg_slice(keys)
+            .arg(timeout_secs)
+            .query(self)
+            .await
+    }
+
+    /// Returns elements in inclusive range `[start, stop]` from list `key` (`LRANGE`).
+    async fn lrange<K: ToRedisArgs, V: FromRedisValue>(
+        &mut self,
+        key: K,
+        start: isize,
+        stop: isize,
+    ) -> RedisResult<Vec<V>> {
+        cmd("LRANGE")
+            .arg(key)
+            .arg(start)
+            .arg(stop)
+            .query(self)
+            .await
+    }
+
+    /// Returns the length of list `key` (`LLEN`).
+    async fn llen<K: ToRedisArgs>(&mut self, key: K) -> RedisResult<usize> {
+        cmd("LLEN").arg(key).query(self).await
+    }
+
+    /// Trims list `key` to `[start, stop]` (`LTRIM`).
+    async fn ltrim<K: ToRedisArgs>(
+        &mut self,
+        key: K,
+        start: isize,
+        stop: isize,
+    ) -> RedisResult<()> {
+        cmd("LTRIM").arg(key).arg(start).arg(stop).exec(self).await
+    }
+
+    // -----------------------------------------------------------------------
+    // Sets
+    // -----------------------------------------------------------------------
+
+    /// Adds `member` to set `key`, returning the number of newly added elements (`SADD`).
+    async fn sadd<K: ToRedisArgs, M: ToRedisArgs>(
+        &mut self,
+        key: K,
+        member: M,
+    ) -> RedisResult<usize> {
+        cmd("SADD").arg(key).arg(member).query(self).await
+    }
+
+    /// Removes `member` from set `key`, returning the number removed (`SREM`).
+    async fn srem<K: ToRedisArgs, M: ToRedisArgs>(
+        &mut self,
+        key: K,
+        member: M,
+    ) -> RedisResult<usize> {
+        cmd("SREM").arg(key).arg(member).query(self).await
+    }
+
+    /// Returns all members of set `key` (`SMEMBERS`).
+    async fn smembers<K: ToRedisArgs, M: FromRedisValue>(&mut self, key: K) -> RedisResult<Vec<M>> {
+        cmd("SMEMBERS").arg(key).query(self).await
+    }
+
+    /// Returns `true` if `member` belongs to set `key` (`SISMEMBER`).
+    async fn sismember<K: ToRedisArgs, M: ToRedisArgs>(
+        &mut self,
+        key: K,
+        member: M,
+    ) -> RedisResult<bool> {
+        cmd("SISMEMBER").arg(key).arg(member).query(self).await
+    }
+
+    /// Returns the cardinality of set `key` (`SCARD`).
+    async fn scard<K: ToRedisArgs>(&mut self, key: K) -> RedisResult<usize> {
+        cmd("SCARD").arg(key).query(self).await
+    }
+
+    // -----------------------------------------------------------------------
+    // Sorted Sets (ZSet)
+    // -----------------------------------------------------------------------
+
+    /// Adds `member` with `score` to sorted set `key` (`ZADD`).
+    async fn zadd<K: ToRedisArgs, M: ToRedisArgs>(
+        &mut self,
+        key: K,
+        score: f64,
+        member: M,
+    ) -> RedisResult<usize> {
+        cmd("ZADD")
+            .arg(key)
+            .arg(score)
+            .arg(member)
+            .query(self)
+            .await
+    }
+
+    /// Removes `member` from sorted set `key` (`ZREM`).
+    async fn zrem<K: ToRedisArgs, M: ToRedisArgs>(
+        &mut self,
+        key: K,
+        member: M,
+    ) -> RedisResult<usize> {
+        cmd("ZREM").arg(key).arg(member).query(self).await
+    }
+
+    /// Returns the score of `member` in sorted set `key` (`ZSCORE`).
+    async fn zscore<K: ToRedisArgs, M: ToRedisArgs>(
+        &mut self,
+        key: K,
+        member: M,
+    ) -> RedisResult<Option<f64>> {
+        cmd("ZSCORE").arg(key).arg(member).query(self).await
+    }
+
+    /// Returns the 0-based ascending rank of `member` in sorted set `key` (`ZRANK`).
+    async fn zrank<K: ToRedisArgs, M: ToRedisArgs>(
+        &mut self,
+        key: K,
+        member: M,
+    ) -> RedisResult<Option<usize>> {
+        cmd("ZRANK").arg(key).arg(member).query(self).await
+    }
+
+    /// Returns members in `[start, stop]` by rank (`ZRANGE`).
+    async fn zrange<K: ToRedisArgs, M: FromRedisValue>(
+        &mut self,
+        key: K,
+        start: isize,
+        stop: isize,
+    ) -> RedisResult<Vec<M>> {
+        cmd("ZRANGE")
+            .arg(key)
+            .arg(start)
+            .arg(stop)
+            .query(self)
+            .await
+    }
+
+    /// Returns `(member, score)` pairs in `[start, stop]` (`ZRANGE ... WITHSCORES`).
+    async fn zrange_withscores<K: ToRedisArgs, M: FromRedisValue>(
+        &mut self,
+        key: K,
+        start: isize,
+        stop: isize,
+    ) -> RedisResult<Vec<(M, f64)>> {
+        let raw = self
+            .send_cmd(
+                &cmd("ZRANGE")
+                    .arg(key)
+                    .arg(start)
+                    .arg(stop)
+                    .arg("WITHSCORES"),
+            )
+            .await?
+            .into_result()?;
+        parse_scored_pairs(raw)
+    }
+
+    /// Returns the cardinality of sorted set `key` (`ZCARD`).
+    async fn zcard<K: ToRedisArgs>(&mut self, key: K) -> RedisResult<usize> {
+        cmd("ZCARD").arg(key).query(self).await
+    }
+
+    /// Increments the score of `member` by `delta` (`ZINCRBY`).
+    async fn zincr<K: ToRedisArgs, M: ToRedisArgs>(
+        &mut self,
+        key: K,
+        delta: f64,
+        member: M,
+    ) -> RedisResult<f64> {
+        cmd("ZINCRBY")
+            .arg(key)
+            .arg(delta)
+            .arg(member)
+            .query(self)
+            .await
+    }
+
+    // -----------------------------------------------------------------------
+    // Streams
+    // -----------------------------------------------------------------------
+
+    /// Appends an entry to stream `key` (`XADD <key> <id> field value ...`), returning the
+    /// generated entry ID. Pass `"*"` for `id` to auto-generate.
+    async fn xadd<K: ToRedisArgs, F: ToRedisArgs, V: ToRedisArgs>(
+        &mut self,
+        key: K,
+        id: &str,
+        fields: &[(F, V)],
+    ) -> RedisResult<String> {
+        let mut c = cmd("XADD").arg(key).arg(id);
+        for (f, v) in fields {
+            c = c.arg(f).arg(v);
+        }
+        c.query(self).await
+    }
+
+    /// Returns the number of entries in stream `key` (`XLEN`).
+    async fn xlen<K: ToRedisArgs>(&mut self, key: K) -> RedisResult<usize> {
+        cmd("XLEN").arg(key).query(self).await
+    }
+
+    /// Reads entries in `[start, end]` from stream `key` (`XRANGE <key> <start> <end> [COUNT n]`).
+    async fn xrange<K: ToRedisArgs>(
+        &mut self,
+        key: K,
+        start: &str,
+        end: &str,
+        count: Option<usize>,
+    ) -> RedisResult<Vec<StreamEntry>> {
+        let mut c = cmd("XRANGE").arg(key).arg(start).arg(end);
+        if let Some(n) = count {
+            c = c.arg("COUNT").arg(n);
+        }
+        let raw = self.send_cmd(&c).await?.into_result()?;
+        parse_stream_entries(raw)
+    }
+
+    // -----------------------------------------------------------------------
+    // Pub/Sub Publishing
+    // -----------------------------------------------------------------------
+
+    /// Publishes `message` to `channel`, returning the number of subscribers that received it
+    /// (`PUBLISH`).
+    async fn publish<Ch: ToRedisArgs, M: ToRedisArgs>(
+        &mut self,
+        channel: Ch,
+        message: M,
+    ) -> RedisResult<usize> {
+        cmd("PUBLISH").arg(channel).arg(message).query(self).await
+    }
+}
+
+impl<C: RedisConn> Commands for C {}
+
+fn parse_scored_pairs<M: FromRedisValue>(raw: Value) -> RedisResult<Vec<(M, f64)>> {
+    match raw {
+        Value::Array(items) => {
+            // RESP3 may return array of 2-element arrays; RESP2 returns flat [m1, s1, m2, s2].
+            if let Some(Value::Array(_)) = items.first() {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let (m, s): (M, f64) = FromRedisValue::from_redis_value(item)?;
+                    out.push((m, s));
+                }
+                return Ok(out);
+            }
+            if items.len() % 2 != 0 {
+                return Err(RedisError::Type(
+                    "expected even number of elements from ZRANGE WITHSCORES".to_string(),
+                ));
+            }
+            let mut out = Vec::with_capacity(items.len() / 2);
+            let mut it = items.into_iter();
+            while let (Some(m), Some(s)) = (it.next(), it.next()) {
+                out.push((M::from_redis_value(m)?, f64::from_redis_value(s)?));
+            }
+            Ok(out)
+        }
+        Value::Nil => Ok(Vec::new()),
+        other => Err(RedisError::Type(
+            format!(
+            "unexpected reply for ZRANGE WITHSCORES: {:?}",
+            other
+        ),
+        )),
+    }
+}
+
+fn parse_stream_entries(raw: Value) -> RedisResult<Vec<StreamEntry>> {
+    match raw {
+        Value::Array(entries) => {
+            let mut out = Vec::with_capacity(entries.len());
+            for entry in entries {
+                match entry {
+                    Value::Array(mut parts) if parts.len() == 2 => {
+                        let fields_val = parts.pop().unwrap();
+                        let id_val = parts.pop().unwrap();
+                        let id = String::from_redis_value(id_val)?;
+                        let fields = parse_stream_fields(fields_val)?;
+                        out.push(StreamEntry { id, fields });
+                    }
+                    other => {
+                        return Err(RedisError::Type(
+                            format!(
+                            "unexpected stream entry shape: {:?}",
+                            other
+                        ),
+                        ));
+                    }
+                }
+            }
+            Ok(out)
+        }
+        Value::Nil => Ok(Vec::new()),
+        other => Err(RedisError::Type(
+            format!(
+            "expected array from XRANGE, got {:?}",
+            other
+        ),
+        )),
+    }
+}
+
+fn parse_stream_fields(raw: Value) -> RedisResult<Vec<(String, Value)>> {
+    match raw {
+        Value::Map(pairs) => {
+            let mut out = Vec::with_capacity(pairs.len());
+            for (k, v) in pairs {
+                out.push((String::from_redis_value(k)?, v));
+            }
+            Ok(out)
+        }
+        Value::Array(items) => {
+            if items.len() % 2 != 0 {
+                return Err(RedisError::Type(
+                    "expected even-length field array in stream entry".to_string(),
+                ));
+            }
+            let mut out = Vec::with_capacity(items.len() / 2);
+            let mut it = items.into_iter();
+            while let (Some(k), Some(v)) = (it.next(), it.next()) {
+                out.push((String::from_redis_value(k)?, v));
+            }
+            Ok(out)
+        }
+        other => Err(RedisError::Type(
+            format!(
+            "unexpected stream fields shape: {:?}",
+            other
+        ),
+        )),
+    }
+}

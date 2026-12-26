@@ -1,0 +1,738 @@
+//! RESP2 and RESP3 protocol values, command frame encoding, and async streaming decoder.
+
+use std::{
+    fmt,
+    io::{AsyncRead, AsyncReadExt},
+    marker::Unpin,
+};
+
+use crate::error::{RedisError, RedisResult};
+
+/// Maximum nesting depth for RESP aggregate frames (arrays, maps, sets, pushes, attributes).
+const MAX_RESP_DEPTH: usize = 64;
+/// Maximum bulk string payload size (512 MiB, matching Redis proto-max-bulk-len).
+const MAX_BULK_LEN: usize = 512 * 1024 * 1024;
+/// Maximum line length for simple RESP header lines (1 MiB).
+const MAX_LINE_LEN: usize = 1024 * 1024;
+
+/// A dynamically typed Redis RESP2/RESP3 protocol value.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    /// Null reply (RESP2 `$-1` / `*-1`, or RESP3 `_`).
+    Nil,
+    /// Simple status string (`+OK`, `+PONG`, etc.).
+    SimpleString(String),
+    /// Binary-safe bulk string (`$...`).
+    BulkString(Vec<u8>),
+    /// Signed 64-bit integer (`:...`).
+    Int(i64),
+    /// RESP3 boolean (`#t` / `#f`).
+    Boolean(bool),
+    /// RESP3 IEEE-754 double (`,...`, including `inf`, `-inf`, `nan`).
+    Double(f64),
+    /// RESP3 arbitrary-precision integer encoded as its decimal text (`(...`).
+    BigNumber(String),
+    /// RESP3 verbatim string (`=...`) with a 3-byte format tag (e.g. `"txt"`, `"mkd"`) and
+    /// payload.
+    VerbatimString {
+        /// Format tag (typically 3 ASCII bytes like `"txt"` or `"mkd"`).
+        format: String,
+        /// Payload text/bytes.
+        data: String,
+    },
+    /// Ordered sequence of values (`*...`).
+    Array(Vec<Value>),
+    /// RESP3 key-value map (`%...`), preserving wire order.
+    Map(Vec<(Value, Value)>),
+    /// RESP3 set (`~...`), preserving wire order.
+    Set(Vec<Value>),
+    /// RESP3 out-of-band push frame (`>...`), e.g. Pub/Sub notifications or invalidations.
+    Push {
+        /// Push kind identifier (first element, e.g. `"pubsub"`, `"message"`, `"invalidate"`).
+        kind: String,
+        /// Remaining payload elements of the push frame.
+        data: Vec<Value>,
+    },
+    /// A Redis server error frame (`-...` or RESP3 `!...`) embedded inside an aggregate reply
+    /// (such as a pipeline or `EXEC` array).
+    ServerError(String),
+}
+
+impl Value {
+    /// Returns `true` if this value is [`Value::Nil`].
+    #[inline]
+    pub fn is_nil(&self) -> bool {
+        matches!(self, Value::Nil)
+    }
+
+    /// Returns `true` if this value is [`Value::ServerError`].
+    #[inline]
+    pub fn is_error(&self) -> bool {
+        matches!(self, Value::ServerError(_))
+    }
+
+    /// Converts a top-level [`Value::ServerError`] into `Err(RedisError::Server { .. })`,
+    /// leaving all other values unchanged.
+    pub fn into_result(self) -> RedisResult<Value> {
+        match self {
+            Value::ServerError(msg) => Err(RedisError::from_server_message(msg)),
+            other => Ok(other),
+        }
+    }
+
+    /// Returns the string slice if this is a [`Value::SimpleString`] or UTF-8
+    /// [`Value::BulkString`].
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Value::SimpleString(s) => Some(s.as_str()),
+            Value::BulkString(b) => std::str::from_utf8(b.as_slice()).ok(),
+            Value::VerbatimString { data, .. } => Some(data.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Returns the raw bytes if this is a [`Value::BulkString`] or [`Value::SimpleString`].
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Value::BulkString(b) => Some(b.as_slice()),
+            Value::SimpleString(s) => Some(s.as_bytes()),
+            Value::VerbatimString { data, .. } => Some(data.as_bytes()),
+            _ => None,
+        }
+    }
+
+    /// Returns the integer value if this is [`Value::Int`].
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Value::Int(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    /// Returns the slice of elements if this is [`Value::Array`] or [`Value::Set`].
+    pub fn as_array(&self) -> Option<&[Value]> {
+        match self {
+            Value::Array(items) | Value::Set(items) => Some(items.as_slice()),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Value::Nil => f.write_str("(nil)"),
+            Value::SimpleString(s) => f.write_str(s.as_str()),
+            Value::BulkString(b) => match std::str::from_utf8(b.as_slice()) {
+                Ok(s) => f.write_str(s),
+                Err(_) => write!(f, "<{} bytes>", b.len()),
+            },
+            Value::Int(n) => write!(f, "{}", n),
+            Value::Boolean(b) => write!(f, "{}", b),
+            Value::Double(d) => write!(f, "{}", d),
+            Value::BigNumber(s) => f.write_str(s.as_str()),
+            Value::VerbatimString { format, data } => write!(f, "{}:{}", format, data),
+            Value::Array(items) | Value::Set(items) => {
+                f.write_str("[")?;
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{}", item)?;
+                }
+                f.write_str("]")
+            }
+            Value::Map(entries) => {
+                f.write_str("{")?;
+                for (i, (k, v)) in entries.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{}: {}", k, v)?;
+                }
+                f.write_str("}")
+            }
+            Value::Push { kind, data } => write!(f, "push({}: {:?})", kind, data),
+            Value::ServerError(msg) => write!(f, "(error) {}", msg),
+        }
+    }
+}
+
+/// Encodes a Redis command (an array of bulk byte arguments) into `out` in standard RESP multibulk
+/// wire format (`*<argc>\r\n$<len>\r\n<arg>\r\n...`).
+pub(crate) fn encode_command_into(args: &[Vec<u8>], out: &mut Vec<u8>) {
+    out.push(b'*');
+    push_usize_ascii(args.len(), out);
+    out.extend_from_slice(b"\r\n");
+    for arg in args {
+        out.push(b'$');
+        push_usize_ascii(arg.len(), out);
+        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(arg.as_slice());
+        out.extend_from_slice(b"\r\n");
+    }
+}
+
+/// Encodes a single [`Value`] in RESP2/RESP3 wire format (primarily used for testing and mock
+/// servers).
+pub fn encode_value_into(val: &Value, out: &mut Vec<u8>) {
+    match val {
+        Value::Nil => out.extend_from_slice(b"$-1\r\n"),
+        Value::SimpleString(s) => {
+            out.push(b'+');
+            out.extend_from_slice(s.as_bytes());
+            out.extend_from_slice(b"\r\n");
+        }
+        Value::ServerError(msg) => {
+            out.push(b'-');
+            out.extend_from_slice(msg.as_bytes());
+            out.extend_from_slice(b"\r\n");
+        }
+        Value::Int(n) => {
+            out.push(b':');
+            out.extend_from_slice(n.to_string().as_bytes());
+            out.extend_from_slice(b"\r\n");
+        }
+        Value::Boolean(b) => {
+            out.extend_from_slice(if *b { b"#t\r\n" } else { b"#f\r\n" });
+        }
+        Value::Double(d) => {
+            out.push(b',');
+            if d.is_nan() {
+                out.extend_from_slice(b"nan");
+            } else if d.is_infinite() {
+                out.extend_from_slice(if *d > 0.0 { b"inf" } else { b"-inf" });
+            } else {
+                out.extend_from_slice(d.to_string().as_bytes());
+            }
+            out.extend_from_slice(b"\r\n");
+        }
+        Value::BigNumber(s) => {
+            out.push(b'(');
+            out.extend_from_slice(s.as_bytes());
+            out.extend_from_slice(b"\r\n");
+        }
+        Value::BulkString(b) => {
+            out.push(b'$');
+            push_usize_ascii(b.len(), out);
+            out.extend_from_slice(b"\r\n");
+            out.extend_from_slice(b.as_slice());
+            out.extend_from_slice(b"\r\n");
+        }
+        Value::VerbatimString { format, data } => {
+            let total = format.len() + 1 + data.len();
+            out.push(b'=');
+            push_usize_ascii(total, out);
+            out.extend_from_slice(b"\r\n");
+            out.extend_from_slice(format.as_bytes());
+            out.push(b':');
+            out.extend_from_slice(data.as_bytes());
+            out.extend_from_slice(b"\r\n");
+        }
+        Value::Array(items) => {
+            out.push(b'*');
+            push_usize_ascii(items.len(), out);
+            out.extend_from_slice(b"\r\n");
+            for item in items {
+                encode_value_into(item, out);
+            }
+        }
+        Value::Set(items) => {
+            out.push(b'~');
+            push_usize_ascii(items.len(), out);
+            out.extend_from_slice(b"\r\n");
+            for item in items {
+                encode_value_into(item, out);
+            }
+        }
+        Value::Map(entries) => {
+            out.push(b'%');
+            push_usize_ascii(entries.len(), out);
+            out.extend_from_slice(b"\r\n");
+            for (k, v) in entries {
+                encode_value_into(k, out);
+                encode_value_into(v, out);
+            }
+        }
+        Value::Push { kind, data } => {
+            out.push(b'>');
+            push_usize_ascii(data.len() + 1, out);
+            out.extend_from_slice(b"\r\n");
+            encode_value_into(&Value::BulkString(kind.as_bytes().to_vec()), out);
+            for item in data {
+                encode_value_into(item, out);
+            }
+        }
+    }
+}
+
+fn push_usize_ascii(mut n: usize, out: &mut Vec<u8>) {
+    if n == 0 {
+        out.push(b'0');
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    while n > 0 {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    out.extend_from_slice(&buf[i..]);
+}
+
+/// Buffered async RESP2/RESP3 frame reader wrapping any `AsyncRead + Unpin`.
+pub(crate) struct RespReader<R> {
+    reader: R,
+    buf: Vec<u8>,
+    scratch: Vec<u8>,
+    pos: usize,
+}
+
+impl<R: AsyncRead + Unpin> RespReader<R> {
+    pub(crate) fn new(reader: R) -> RespReader<R> {
+        RespReader {
+            reader,
+            buf: Vec::with_capacity(8192),
+            scratch: vec![0u8; 8192],
+            pos: 0,
+        }
+    }
+
+    async fn fill_buf(&mut self) -> RedisResult<usize> {
+        if self.pos > 0 {
+            if self.pos >= self.buf.len() {
+                self.buf.clear();
+                self.pos = 0;
+            } else if self.pos >= 4096 {
+                let remaining = self.buf.len() - self.pos;
+                self.buf.copy_within(self.pos.., 0);
+                self.buf.truncate(remaining);
+                self.pos = 0;
+            }
+        }
+        let n = self.reader.read(self.scratch.as_mut_slice()).await?;
+        if n > 0 {
+            self.buf.extend_from_slice(&self.scratch[..n]);
+        }
+        Ok(n)
+    }
+
+    async fn read_line(&mut self) -> RedisResult<Vec<u8>> {
+        loop {
+            let slice = &self.buf[self.pos..];
+            if let Some(crlf) = find_crlf(slice) {
+                let line = slice[..crlf].to_vec();
+                self.pos += crlf + 2;
+                return Ok(line);
+            }
+            if slice.len() > MAX_LINE_LEN {
+                return Err(RedisError::Protocol(
+                    "RESP header line exceeds maximum length".to_string(),
+                ));
+            }
+            let n = self.fill_buf().await?;
+            if n == 0 {
+                return Err(RedisError::Closed(
+                    "unexpected EOF while reading RESP frame".to_string(),
+                ));
+            }
+        }
+    }
+
+    async fn read_exact_bytes(&mut self, len: usize) -> RedisResult<Vec<u8>> {
+        if len > MAX_BULK_LEN {
+            return Err(RedisError::Protocol(
+                format!(
+                "RESP bulk payload length {} exceeds limit",
+                len
+            ),
+            ));
+        }
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            let avail = self.buf.len() - self.pos;
+            if avail > 0 {
+                let take = avail.min(len - out.len());
+                out.extend_from_slice(&self.buf[self.pos..self.pos + take]);
+                self.pos += take;
+            } else {
+                let n = self.fill_buf().await?;
+                if n == 0 {
+                    return Err(RedisError::Closed(
+                        "unexpected EOF while reading RESP bulk payload".to_string(),
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn expect_crlf(&mut self) -> RedisResult<()> {
+        let crlf = self.read_exact_bytes(2).await?;
+        if crlf[0] != b'\r' || crlf[1] != b'\n' {
+            return Err(RedisError::Protocol(
+                "expected CRLF terminator after RESP bulk payload".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Reads the next complete RESP2/RESP3 frame from the stream.
+    ///
+    /// Returns `Ok(None)` only on clean EOF at a frame boundary.
+    pub(crate) async fn read_value(&mut self) -> RedisResult<Option<Value>> {
+        // Check for clean EOF at frame boundary.
+        while self.pos >= self.buf.len() {
+            let n = self.fill_buf().await?;
+            if n == 0 {
+                return Ok(None);
+            }
+        }
+        let val = self.read_frame().await?;
+        Ok(Some(val))
+    }
+
+    async fn read_frame(&mut self) -> RedisResult<Value> {
+        let mut stack: Vec<FrameBuilder> = Vec::new();
+        loop {
+            let line = self.read_line().await?;
+            if line.is_empty() {
+                return Err(RedisError::Protocol("empty RESP frame header".to_string()));
+            }
+            let prefix = line[0];
+            let body = &line[1..];
+
+            let mut ready: Option<Value> = None;
+            match prefix {
+                b'+' => {
+                    let s = String::from_utf8(body.to_vec()).map_err(|_| {
+                        RedisError::Protocol("invalid UTF-8 in simple string".to_string())
+                    })?;
+                    ready = Some(Value::SimpleString(s));
+                }
+                b'-' => {
+                    let s = String::from_utf8_lossy(body).into_owned();
+                    ready = Some(Value::ServerError(s));
+                }
+                b':' => {
+                    let s = std::str::from_utf8(body).map_err(|_| {
+                        RedisError::Protocol("invalid UTF-8 in integer".to_string())
+                    })?;
+                    let n: i64 = s.parse().map_err(|_| {
+                        RedisError::Protocol(format!("invalid RESP integer `{}`", s))
+                    })?;
+                    ready = Some(Value::Int(n));
+                }
+                b'_' => {
+                    ready = Some(Value::Nil);
+                }
+                b'#' => {
+                    if body == b"t" {
+                        ready = Some(Value::Boolean(true));
+                    } else if body == b"f" {
+                        ready = Some(Value::Boolean(false));
+                    } else {
+                        return Err(RedisError::Protocol("invalid RESP3 boolean".to_string()));
+                    }
+                }
+                b',' => {
+                    let s = std::str::from_utf8(body)
+                        .map_err(|_| RedisError::Protocol("invalid UTF-8 in double".to_string()))?;
+                    ready = Some(Value::Double(parse_resp3_double(s)?));
+                }
+                b'(' => {
+                    let s = String::from_utf8(body.to_vec()).map_err(|_| {
+                        RedisError::Protocol("invalid UTF-8 in big number".to_string())
+                    })?;
+                    ready = Some(Value::BigNumber(s));
+                }
+                b'$' => {
+                    let len = parse_isize(body, "bulk string length")?;
+                    if len < 0 {
+                        ready = Some(Value::Nil);
+                    } else {
+                        let data = self.read_exact_bytes(len as usize).await?;
+                        self.expect_crlf().await?;
+                        ready = Some(Value::BulkString(data));
+                    }
+                }
+                b'!' => {
+                    let len = parse_isize(body, "blob error length")?;
+                    if len < 0 {
+                        ready = Some(Value::ServerError(String::new()));
+                    } else {
+                        let data = self.read_exact_bytes(len as usize).await?;
+                        self.expect_crlf().await?;
+                        let msg = String::from_utf8_lossy(data.as_slice()).into_owned();
+                        ready = Some(Value::ServerError(msg));
+                    }
+                }
+                b'=' => {
+                    let len = parse_isize(body, "verbatim string length")?;
+                    if len < 0 {
+                        ready = Some(Value::Nil);
+                    } else {
+                        let raw = self.read_exact_bytes(len as usize).await?;
+                        self.expect_crlf().await?;
+                        if raw.len() >= 4 && raw[3] == b':' {
+                            let format = String::from_utf8_lossy(&raw[..3]).into_owned();
+                            let data = String::from_utf8_lossy(&raw[4..]).into_owned();
+                            ready = Some(Value::VerbatimString { format, data });
+                        } else {
+                            let data = String::from_utf8_lossy(raw.as_slice()).into_owned();
+                            ready = Some(Value::VerbatimString {
+                                format: String::new(),
+                                data,
+                            });
+                        }
+                    }
+                }
+                b'*' => {
+                    let count = parse_isize(body, "array length")?;
+                    if count < 0 {
+                        ready = Some(Value::Nil);
+                    } else if count == 0 {
+                        ready = Some(Value::Array(Vec::new()));
+                    } else {
+                        if stack.len() >= MAX_RESP_DEPTH {
+                            return Err(RedisError::Protocol(
+                                "RESP nesting depth exceeds limit".to_string(),
+                            ));
+                        }
+                        let n = count as usize;
+                        stack.push(FrameBuilder::Array {
+                            items: Vec::with_capacity(n.min(4096)),
+                            remaining: n,
+                        });
+                    }
+                }
+                b'~' => {
+                    let count = parse_isize(body, "set length")?;
+                    if count < 0 {
+                        ready = Some(Value::Nil);
+                    } else if count == 0 {
+                        ready = Some(Value::Set(Vec::new()));
+                    } else {
+                        if stack.len() >= MAX_RESP_DEPTH {
+                            return Err(RedisError::Protocol(
+                                "RESP nesting depth exceeds limit".to_string(),
+                            ));
+                        }
+                        let n = count as usize;
+                        stack.push(FrameBuilder::Set {
+                            items: Vec::with_capacity(n.min(4096)),
+                            remaining: n,
+                        });
+                    }
+                }
+                b'%' => {
+                    let count = parse_isize(body, "map length")?;
+                    if count < 0 {
+                        ready = Some(Value::Nil);
+                    } else if count == 0 {
+                        ready = Some(Value::Map(Vec::new()));
+                    } else {
+                        if stack.len() >= MAX_RESP_DEPTH {
+                            return Err(RedisError::Protocol(
+                                "RESP nesting depth exceeds limit".to_string(),
+                            ));
+                        }
+                        let n = count as usize;
+                        stack.push(FrameBuilder::Map {
+                            pairs: Vec::with_capacity(n.min(4096)),
+                            pending_key: None,
+                            remaining: n,
+                        });
+                    }
+                }
+                b'>' => {
+                    let count = parse_isize(body, "push length")?;
+                    if count <= 0 {
+                        ready = Some(Value::Push {
+                            kind: String::new(),
+                            data: Vec::new(),
+                        });
+                    } else {
+                        if stack.len() >= MAX_RESP_DEPTH {
+                            return Err(RedisError::Protocol(
+                                "RESP nesting depth exceeds limit".to_string(),
+                            ));
+                        }
+                        let n = count as usize;
+                        stack.push(FrameBuilder::Push {
+                            items: Vec::with_capacity(n.min(4096)),
+                            remaining: n,
+                        });
+                    }
+                }
+                b'|' => {
+                    let count = parse_isize(body, "attribute length")?;
+                    if count > 0 {
+                        if stack.len() >= MAX_RESP_DEPTH {
+                            return Err(RedisError::Protocol(
+                                "RESP nesting depth exceeds limit".to_string(),
+                            ));
+                        }
+                        stack.push(FrameBuilder::Attribute {
+                            remaining_values: (count as usize) * 2,
+                        });
+                    }
+                }
+                other => {
+                    return Err(RedisError::Protocol(
+                        format!(
+                        "unexpected RESP type byte 0x{:02x}",
+                        other
+                    ),
+                    ));
+                }
+            }
+
+            while let Some(val) = ready {
+                match stack.pop() {
+                    None => return Ok(val),
+                    Some(FrameBuilder::Array {
+                        mut items,
+                        remaining,
+                    }) => {
+                        items.push(val);
+                        if remaining <= 1 {
+                            ready = Some(Value::Array(items));
+                        } else {
+                            stack.push(FrameBuilder::Array {
+                                items,
+                                remaining: remaining - 1,
+                            });
+                            ready = None;
+                        }
+                    }
+                    Some(FrameBuilder::Set {
+                        mut items,
+                        remaining,
+                    }) => {
+                        items.push(val);
+                        if remaining <= 1 {
+                            ready = Some(Value::Set(items));
+                        } else {
+                            stack.push(FrameBuilder::Set {
+                                items,
+                                remaining: remaining - 1,
+                            });
+                            ready = None;
+                        }
+                    }
+                    Some(FrameBuilder::Push {
+                        mut items,
+                        remaining,
+                    }) => {
+                        items.push(val);
+                        if remaining <= 1 {
+                            let mut it = items.into_iter();
+                            let first = it.next().unwrap_or(Value::Nil);
+                            let kind = first.as_str().unwrap_or("").to_string();
+                            let data: Vec<Value> = it.collect();
+                            ready = Some(Value::Push { kind, data });
+                        } else {
+                            stack.push(FrameBuilder::Push {
+                                items,
+                                remaining: remaining - 1,
+                            });
+                            ready = None;
+                        }
+                    }
+                    Some(FrameBuilder::Map {
+                        mut pairs,
+                        pending_key,
+                        remaining,
+                    }) => match pending_key {
+                        None => {
+                            stack.push(FrameBuilder::Map {
+                                pairs,
+                                pending_key: Some(val),
+                                remaining,
+                            });
+                            ready = None;
+                        }
+                        Some(k) => {
+                            pairs.push((k, val));
+                            if remaining <= 1 {
+                                ready = Some(Value::Map(pairs));
+                            } else {
+                                stack.push(FrameBuilder::Map {
+                                    pairs,
+                                    pending_key: None,
+                                    remaining: remaining - 1,
+                                });
+                                ready = None;
+                            }
+                        }
+                    },
+                    Some(FrameBuilder::Attribute { remaining_values }) => {
+                        if remaining_values > 1 {
+                            stack.push(FrameBuilder::Attribute {
+                                remaining_values: remaining_values - 1,
+                            });
+                        }
+                        ready = None;
+                    }
+                }
+            }
+        }
+    }
+}
+
+enum FrameBuilder {
+    Array {
+        items: Vec<Value>,
+        remaining: usize,
+    },
+    Set {
+        items: Vec<Value>,
+        remaining: usize,
+    },
+    Push {
+        items: Vec<Value>,
+        remaining: usize,
+    },
+    Map {
+        pairs: Vec<(Value, Value)>,
+        pending_key: Option<Value>,
+        remaining: usize,
+    },
+    Attribute {
+        remaining_values: usize,
+    },
+}
+
+fn find_crlf(slice: &[u8]) -> Option<usize> {
+    if slice.len() < 2 {
+        return None;
+    }
+    let mut i = 0usize;
+    while i + 1 < slice.len() {
+        if slice[i] == b'\r' && slice[i + 1] == b'\n' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_isize(body: &[u8], label: &str) -> RedisResult<isize> {
+    let s = std::str::from_utf8(body)
+        .map_err(|_| RedisError::Protocol(format!("invalid UTF-8 in {}", label)))?;
+    s.parse::<isize>()
+        .map_err(|_| RedisError::Protocol(format!("invalid {} `{}`", label, s)))
+}
+
+fn parse_resp3_double(s: &str) -> RedisResult<f64> {
+    match s {
+        "inf" | "+inf" => Ok(f64::INFINITY),
+        "-inf" => Ok(f64::NEG_INFINITY),
+        "nan" | "NaN" => Ok(f64::NAN),
+        _ => s
+            .parse::<f64>()
+            .map_err(|_| RedisError::Protocol(format!("invalid RESP3 double `{}`", s))),
+    }
+}

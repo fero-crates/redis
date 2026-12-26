@@ -1,0 +1,247 @@
+//! Connection URL parsing and client, pool, and cluster configuration types.
+
+use std::time::Duration;
+
+use url::Url;
+
+use crate::error::{RedisError, RedisResult};
+
+/// Wire protocol version negotiated with the Redis server.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum Protocol {
+    /// RESP2 (default, compatible with all Redis/Valkey versions).
+    #[default]
+    Resp2,
+    /// RESP3 (negotiated via `HELLO 3`).
+    Resp3,
+}
+
+#[cfg(feature = "tls")]
+type TlsConnectorSlot = Option<tls::TlsConnector>;
+#[cfg(not(feature = "tls"))]
+type TlsConnectorSlot = ();
+
+/// Parsed connection parameters for a standalone Redis node or cluster seed node.
+#[derive(Clone, Debug)]
+pub struct ConnectionInfo {
+    /// Hostname or IP address (default `"127.0.0.1"`).
+    pub host: String,
+    /// TCP port (default `6379`).
+    pub port: u16,
+    /// Enable TLS (`rediss://`).
+    pub tls: bool,
+    /// Optional ACL username (Redis 6+).
+    pub username: Option<String>,
+    /// Optional password.
+    pub password: Option<String>,
+    /// Logical database index (`SELECT <db>`, default `0`).
+    pub db: i64,
+    /// Wire protocol version (RESP2 or RESP3).
+    pub protocol: Protocol,
+    /// Optional client connection name (`CLIENT SETNAME`).
+    pub client_name: Option<String>,
+    /// Optional TCP/TLS connect timeout.
+    pub connect_timeout: Option<Duration>,
+    /// Optional per-command response timeout.
+    pub response_timeout: Option<Duration>,
+    pub(crate) tls_connector: TlsConnectorSlot,
+}
+
+#[cfg(feature = "tls")]
+fn default_tls_slot() -> TlsConnectorSlot {
+    None
+}
+
+#[cfg(not(feature = "tls"))]
+fn default_tls_slot() -> TlsConnectorSlot {}
+
+impl ConnectionInfo {
+    /// Parses a Redis connection URL.
+    ///
+    /// Supported formats:
+    /// - `redis://[user:pass@]host[:port][/db][?protocol=2|3&timeout_ms=5000&connect_timeout_ms=5000&client_name=app]`
+    /// - `rediss://...` (enables TLS; requires the `tls` feature)
+    ///
+    /// # Examples
+    ///
+    /// ```fero
+    /// use redis::{ConnectionInfo, Protocol};
+    ///
+    /// let info = ConnectionInfo::parse("redis://alice:secret@127.0.0.1:6380/2?protocol=3").unwrap();
+    /// assert_eq!(info.host, "127.0.0.1");
+    /// assert_eq!(info.port, 6380);
+    /// assert_eq!(info.username.as_deref(), Some("alice"));
+    /// assert_eq!(info.password.as_deref(), Some("secret"));
+    /// assert_eq!(info.db, 2);
+    /// assert_eq!(info.protocol, Protocol::Resp3);
+    /// ```
+    pub fn parse(input: &str) -> RedisResult<ConnectionInfo> {
+        let parsed = Url::parse(input)
+            .map_err(|e| RedisError::InvalidConfig(format!("invalid URL `{}`: {}", input, e)))?;
+
+        let tls = match parsed.scheme() {
+            "redis" => false,
+            "rediss" => true,
+            other => {
+                return Err(RedisError::InvalidConfig(
+                    format!(
+                    "unsupported scheme `{}` (expected `redis` or `rediss`)",
+                    other
+                ),
+                ));
+            }
+        };
+
+        let host = parsed
+            .host_str()
+            .filter(|h| !h.is_empty())
+            .ok_or_else(|| RedisError::InvalidConfig("missing host in Redis URL".to_string()))?
+            .to_string();
+        let port = parsed.port().unwrap_or(6379);
+
+        let username = if parsed.username().is_empty() {
+            None
+        } else {
+            Some(decode_percent(parsed.username()))
+        };
+        let password = parsed.password().map(decode_percent);
+
+        let path = parsed.path().trim_matches('/');
+        let db = if path.is_empty() {
+            0i64
+        } else {
+            path.parse::<i64>().map_err(|_| {
+                RedisError::InvalidConfig(format!("invalid database index `{}`", path))
+            })?
+        };
+
+        let mut protocol = Protocol::Resp2;
+        let mut client_name: Option<String> = None;
+        let mut connect_timeout: Option<Duration> = None;
+        let mut response_timeout: Option<Duration> = None;
+
+        for (k, v) in parsed.query_pairs() {
+            match k.as_ref() {
+                "protocol" => match v.as_ref() {
+                    "2" | "resp2" | "RESP2" => protocol = Protocol::Resp2,
+                    "3" | "resp3" | "RESP3" => protocol = Protocol::Resp3,
+                    other => {
+                        return Err(RedisError::InvalidConfig(
+                            format!(
+                            "unsupported protocol `{}` (expected 2 or 3)",
+                            other
+                        ),
+                        ));
+                    }
+                },
+                "client_name" => {
+                    if !v.is_empty() {
+                        client_name = Some(v.into_owned());
+                    }
+                }
+                "connect_timeout_ms" => {
+                    let ms: u64 = v.parse().map_err(|_| {
+                        RedisError::InvalidConfig(format!("invalid connect_timeout_ms `{}`", v))
+                    })?;
+                    connect_timeout = Some(Duration::from_millis(ms));
+                }
+                "timeout_ms" | "response_timeout_ms" => {
+                    let ms: u64 = v.parse().map_err(|_| {
+                        RedisError::InvalidConfig(format!("invalid timeout_ms `{}`", v))
+                    })?;
+                    response_timeout = Some(Duration::from_millis(ms));
+                }
+                _ => {}
+            }
+        }
+
+        Ok(ConnectionInfo {
+            host,
+            port,
+            tls,
+            username,
+            password,
+            db,
+            protocol,
+            client_name,
+            connect_timeout,
+            response_timeout,
+            tls_connector: default_tls_slot(),
+        })
+    }
+
+    /// Configures a custom `tls::TlsConnector` for `rediss://` connections (requires `tls`).
+    #[cfg(feature = "tls")]
+    pub fn with_tls_connector(mut self, connector: tls::TlsConnector) -> ConnectionInfo {
+        self.tls = true;
+        self.tls_connector = Some(connector);
+        self
+    }
+
+    /// Formats the target address as `host:port` (bracketing IPv6 literals).
+    pub fn addr_string(&self) -> String {
+        if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+
+    /// Creates a copy of this configuration pointing to a different `host` and `port`
+    /// (preserving credentials, TLS settings, timeouts, and protocol).
+    pub fn with_endpoint(&self, host: String, port: u16) -> ConnectionInfo {
+        let mut next = self.clone();
+        next.host = host;
+        next.port = port;
+        next
+    }
+}
+
+/// Configuration for [`crate::Pool`].
+#[derive(Clone, Debug)]
+pub struct PoolConfig {
+    /// Maximum number of concurrent connections managed by the pool (default `16`).
+    pub max_size: usize,
+    /// Optional timeout when waiting for a connection from the pool.
+    pub wait_timeout: Option<Duration>,
+    /// If `true`, sends `PING` before handing out an idle pooled connection (default `false`).
+    pub test_on_checkout: bool,
+}
+
+impl Default for PoolConfig {
+    fn default() -> PoolConfig {
+        PoolConfig {
+            max_size: 16,
+            wait_timeout: None,
+            test_on_checkout: false,
+        }
+    }
+}
+
+/// Configuration for [`crate::cluster::ClusterClient`].
+#[derive(Clone, Debug)]
+pub struct ClusterConfig {
+    /// Maximum redirect / retry attempts (`MOVED`, `ASK`, `TRYAGAIN`, `CLUSTERDOWN`) per command
+    /// (default `16`).
+    pub max_retries: usize,
+    /// Initial backoff delay before retrying `TRYAGAIN` or `CLUSTERDOWN` (default `50ms`).
+    pub retry_delay: Duration,
+    /// Enable reading from replica nodes when available (default `false`).
+    pub read_from_replicas: bool,
+}
+
+impl Default for ClusterConfig {
+    fn default() -> ClusterConfig {
+        ClusterConfig {
+            max_retries: 16,
+            retry_delay: Duration::from_millis(50),
+            read_from_replicas: false,
+        }
+    }
+}
+
+fn decode_percent(s: &str) -> String {
+    url::percent_encoding::percent_decode_str(s)
+        .decode_utf8_lossy()
+        .into_owned()
+}

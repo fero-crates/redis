@@ -1,0 +1,576 @@
+//! Type conversion traits ([`ToRedisArgs`] and [`FromRedisValue`]) and command option structs.
+
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    hash::Hash,
+};
+
+use crate::{
+    error::{RedisError, RedisResult},
+    resp::Value,
+};
+
+/// Converts Fero values into one or more binary-safe Redis command arguments.
+pub trait ToRedisArgs {
+    /// Appends serialized argument byte slices to `out`.
+    fn write_redis_args(&self, out: &mut Vec<Vec<u8>>);
+}
+
+impl<'a, T: ToRedisArgs + ?Sized> ToRedisArgs for &'a T {
+    fn write_redis_args(&self, out: &mut Vec<Vec<u8>>) {
+        (*self).write_redis_args(out);
+    }
+}
+
+impl ToRedisArgs for str {
+    fn write_redis_args(&self, out: &mut Vec<Vec<u8>>) {
+        out.push(self.as_bytes().to_vec());
+    }
+}
+
+impl ToRedisArgs for String {
+    fn write_redis_args(&self, out: &mut Vec<Vec<u8>>) {
+        out.push(self.as_bytes().to_vec());
+    }
+}
+
+impl ToRedisArgs for [u8] {
+    fn write_redis_args(&self, out: &mut Vec<Vec<u8>>) {
+        out.push(self.to_vec());
+    }
+}
+
+impl ToRedisArgs for Vec<u8> {
+    fn write_redis_args(&self, out: &mut Vec<Vec<u8>>) {
+        out.push(self.clone());
+    }
+}
+
+impl ToRedisArgs for bool {
+    fn write_redis_args(&self, out: &mut Vec<Vec<u8>>) {
+        out.push(if *self { b"1".to_vec() } else { b"0".to_vec() });
+    }
+}
+
+macro_rules! impl_to_redis_args_num {
+    ($($t:ty),+) => {
+        $(
+            impl ToRedisArgs for $t {
+                fn write_redis_args(&self, out: &mut Vec<Vec<u8>>) {
+                    out.push(self.to_string().into_bytes());
+                }
+            }
+        )+
+    };
+}
+
+impl_to_redis_args_num!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize, f32, f64);
+
+impl<T: ToRedisArgs> ToRedisArgs for Option<T> {
+    fn write_redis_args(&self, out: &mut Vec<Vec<u8>>) {
+        if let Some(v) = self {
+            v.write_redis_args(out);
+        }
+    }
+}
+
+impl<A: ToRedisArgs, B: ToRedisArgs> ToRedisArgs for (A, B) {
+    fn write_redis_args(&self, out: &mut Vec<Vec<u8>>) {
+        self.0.write_redis_args(out);
+        self.1.write_redis_args(out);
+    }
+}
+
+/// Converts a Redis [`Value`] reply into a strongly typed Fero value.
+pub trait FromRedisValue: Sized {
+    /// Decodes `v` into `Self`, returning [`RedisError::Type`] on mismatch or
+    /// [`RedisError::Server`] if `v` is a server error.
+    fn from_redis_value(v: Value) -> RedisResult<Self>;
+
+    /// Optional fast path for converting raw bytes into `Vec<Self>` (overridden by `u8` so
+    /// `Vec<u8>` decodes bulk strings directly).
+    fn from_byte_vec(_bytes: Vec<u8>) -> Option<Vec<Self>> {
+        None
+    }
+}
+
+impl FromRedisValue for Value {
+    fn from_redis_value(v: Value) -> RedisResult<Value> {
+        v.into_result()
+    }
+}
+
+impl FromRedisValue for () {
+    fn from_redis_value(v: Value) -> RedisResult<()> {
+        let _ = v.into_result()?;
+        Ok(())
+    }
+}
+
+impl FromRedisValue for bool {
+    fn from_redis_value(v: Value) -> RedisResult<bool> {
+        match v.into_result()? {
+            Value::Boolean(b) => Ok(b),
+            Value::Int(n) => Ok(n != 0),
+            Value::Nil => Ok(false),
+            Value::SimpleString(s) => match s.as_str() {
+                "OK" | "1" | "true" | "TRUE" => Ok(true),
+                "0" | "false" | "FALSE" => Ok(false),
+                _ => Err(RedisError::Type(format!("cannot convert `{}` to bool", s))),
+            },
+            Value::BulkString(b) => {
+                let s = std::str::from_utf8(b.as_slice())
+                    .map_err(|_| RedisError::Type("non-UTF-8 bulk string for bool".to_string()))?;
+                match s {
+                    "1" | "true" | "TRUE" | "OK" => Ok(true),
+                    "0" | "false" | "FALSE" => Ok(false),
+                    _ => Err(RedisError::Type(format!("cannot convert `{}` to bool", s))),
+                }
+            }
+            other => Err(RedisError::Type(
+                format!(
+                "cannot convert {:?} to bool",
+                other
+            ),
+            )),
+        }
+    }
+}
+
+impl FromRedisValue for String {
+    fn from_redis_value(v: Value) -> RedisResult<String> {
+        match v.into_result()? {
+            Value::SimpleString(s) => Ok(s),
+            Value::BulkString(b) => String::from_utf8(b)
+                .map_err(|_| RedisError::Type("bulk string is not valid UTF-8".to_string())),
+            Value::Int(n) => Ok(n.to_string()),
+            Value::Double(d) => Ok(d.to_string()),
+            Value::BigNumber(s) => Ok(s),
+            Value::VerbatimString { data, .. } => Ok(data),
+            other => Err(RedisError::Type(
+                format!(
+                "cannot convert {:?} to String",
+                other
+            ),
+            )),
+        }
+    }
+}
+
+impl FromRedisValue for i64 {
+    fn from_redis_value(v: Value) -> RedisResult<i64> {
+        match v.into_result()? {
+            Value::Int(n) => Ok(n),
+            Value::BulkString(b) => {
+                let s = std::str::from_utf8(b.as_slice())
+                    .map_err(|_| RedisError::Type("non-UTF-8 bulk string for i64".to_string()))?;
+                s.parse::<i64>()
+                    .map_err(|_| RedisError::Type(format!("cannot parse `{}` as i64", s)))
+            }
+            Value::SimpleString(s) => s
+                .parse::<i64>()
+                .map_err(|_| RedisError::Type(format!("cannot parse `{}` as i64", s))),
+            other => Err(RedisError::Type(
+                format!("cannot convert {:?} to i64", other),
+            )),
+        }
+    }
+}
+
+impl FromRedisValue for u64 {
+    fn from_redis_value(v: Value) -> RedisResult<u64> {
+        match v.into_result()? {
+            Value::Int(n) => {
+                if n < 0 {
+                    Err(RedisError::Type(format!("negative integer {} for u64", n)))
+                } else {
+                    Ok(n as u64)
+                }
+            }
+            Value::BulkString(b) => {
+                let s = std::str::from_utf8(b.as_slice())
+                    .map_err(|_| RedisError::Type("non-UTF-8 bulk string for u64".to_string()))?;
+                s.parse::<u64>()
+                    .map_err(|_| RedisError::Type(format!("cannot parse `{}` as u64", s)))
+            }
+            Value::SimpleString(s) => s
+                .parse::<u64>()
+                .map_err(|_| RedisError::Type(format!("cannot parse `{}` as u64", s))),
+            other => Err(RedisError::Type(
+                format!("cannot convert {:?} to u64", other),
+            )),
+        }
+    }
+}
+
+impl FromRedisValue for u8 {
+    fn from_redis_value(v: Value) -> RedisResult<u8> {
+        let n = i64::from_redis_value(v)?;
+        if n < 0 || n > (u8::MAX as i64) {
+            return Err(RedisError::Type(
+                format!("integer {} out of range for u8", n),
+            ));
+        }
+        Ok(n as u8)
+    }
+
+    fn from_byte_vec(bytes: Vec<u8>) -> Option<Vec<u8>> {
+        Some(bytes)
+    }
+}
+
+macro_rules! impl_from_redis_small_int {
+    ($($t:ty),+) => {
+        $(
+            impl FromRedisValue for $t {
+                fn from_redis_value(v: Value) -> RedisResult<$t> {
+                    let n = i64::from_redis_value(v)?;
+                    if n < (<$t>::MIN as i64) || n > (<$t>::MAX as i64) {
+                        return Err(RedisError::Type(format!("integer {} out of range", n)));
+                    }
+                    Ok(n as $t)
+                }
+            }
+        )+
+    };
+}
+
+impl_from_redis_small_int!(i8, i16, i32, u16, u32);
+
+impl FromRedisValue for isize {
+    fn from_redis_value(v: Value) -> RedisResult<isize> {
+        Ok(i64::from_redis_value(v)? as isize)
+    }
+}
+
+impl FromRedisValue for usize {
+    fn from_redis_value(v: Value) -> RedisResult<usize> {
+        Ok(u64::from_redis_value(v)? as usize)
+    }
+}
+
+impl FromRedisValue for f64 {
+    fn from_redis_value(v: Value) -> RedisResult<f64> {
+        match v.into_result()? {
+            Value::Double(d) => Ok(d),
+            Value::Int(n) => Ok(n as f64),
+            Value::BulkString(b) => {
+                let s = std::str::from_utf8(b.as_slice())
+                    .map_err(|_| RedisError::Type("non-UTF-8 bulk string for f64".to_string()))?;
+                s.parse::<f64>()
+                    .map_err(|_| RedisError::Type(format!("cannot parse `{}` as f64", s)))
+            }
+            Value::SimpleString(s) => s
+                .parse::<f64>()
+                .map_err(|_| RedisError::Type(format!("cannot parse `{}` as f64", s))),
+            other => Err(RedisError::Type(
+                format!("cannot convert {:?} to f64", other),
+            )),
+        }
+    }
+}
+
+impl FromRedisValue for f32 {
+    fn from_redis_value(v: Value) -> RedisResult<f32> {
+        Ok(f64::from_redis_value(v)? as f32)
+    }
+}
+
+impl<T: FromRedisValue> FromRedisValue for Option<T> {
+    fn from_redis_value(v: Value) -> RedisResult<Option<T>> {
+        match v.into_result()? {
+            Value::Nil => Ok(None),
+            other => Ok(Some(T::from_redis_value(other)?)),
+        }
+    }
+}
+
+impl<T: FromRedisValue> FromRedisValue for Vec<T> {
+    fn from_redis_value(v: Value) -> RedisResult<Vec<T>> {
+        match v.into_result()? {
+            Value::BulkString(b) => T::from_byte_vec(b)
+                .ok_or_else(|| RedisError::Type("cannot convert bulk string to Vec".to_string())),
+            Value::SimpleString(s) => T::from_byte_vec(s.into_bytes())
+                .ok_or_else(|| RedisError::Type("cannot convert simple string to Vec".to_string())),
+            Value::VerbatimString { data, .. } => {
+                T::from_byte_vec(data.into_bytes()).ok_or_else(|| {
+                    RedisError::Type("cannot convert verbatim string to Vec".to_string())
+                })
+            }
+            Value::Array(items) | Value::Set(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(T::from_redis_value(item)?);
+                }
+                Ok(out)
+            }
+            Value::Nil => Ok(Vec::new()),
+            other => Err(RedisError::Type(
+                format!(
+                "cannot convert {:?} to Vec",
+                other
+            ),
+            )),
+        }
+    }
+}
+
+impl<K: FromRedisValue + Hash + Eq, V: FromRedisValue> FromRedisValue for HashMap<K, V> {
+    fn from_redis_value(v: Value) -> RedisResult<HashMap<K, V>> {
+        match v.into_result()? {
+            Value::Map(pairs) => {
+                let mut map = HashMap::with_capacity(pairs.len());
+                for (rk, rv) in pairs {
+                    map.insert(K::from_redis_value(rk)?, V::from_redis_value(rv)?);
+                }
+                Ok(map)
+            }
+            Value::Array(items) => {
+                if items.len() % 2 != 0 {
+                    return Err(RedisError::Type(
+                        "expected even-length array for HashMap".to_string(),
+                    ));
+                }
+                let mut map = HashMap::with_capacity(items.len() / 2);
+                let mut iter = items.into_iter();
+                while let (Some(rk), Some(rv)) = (iter.next(), iter.next()) {
+                    map.insert(K::from_redis_value(rk)?, V::from_redis_value(rv)?);
+                }
+                Ok(map)
+            }
+            Value::Nil => Ok(HashMap::new()),
+            other => Err(RedisError::Type(
+                format!(
+                "cannot convert {:?} to HashMap",
+                other
+            ),
+            )),
+        }
+    }
+}
+
+impl<K: FromRedisValue + Ord, V: FromRedisValue> FromRedisValue for BTreeMap<K, V> {
+    fn from_redis_value(v: Value) -> RedisResult<BTreeMap<K, V>> {
+        match v.into_result()? {
+            Value::Map(pairs) => {
+                let mut map = BTreeMap::new();
+                for (rk, rv) in pairs {
+                    map.insert(K::from_redis_value(rk)?, V::from_redis_value(rv)?);
+                }
+                Ok(map)
+            }
+            Value::Array(items) => {
+                if items.len() % 2 != 0 {
+                    return Err(RedisError::Type(
+                        "expected even-length array for BTreeMap".to_string(),
+                    ));
+                }
+                let mut map = BTreeMap::new();
+                let mut iter = items.into_iter();
+                while let (Some(rk), Some(rv)) = (iter.next(), iter.next()) {
+                    map.insert(K::from_redis_value(rk)?, V::from_redis_value(rv)?);
+                }
+                Ok(map)
+            }
+            Value::Nil => Ok(BTreeMap::new()),
+            other => Err(RedisError::Type(
+                format!(
+                "cannot convert {:?} to BTreeMap",
+                other
+            ),
+            )),
+        }
+    }
+}
+
+impl<T: FromRedisValue + Hash + Eq> FromRedisValue for HashSet<T> {
+    fn from_redis_value(v: Value) -> RedisResult<HashSet<T>> {
+        match v.into_result()? {
+            Value::Set(items) | Value::Array(items) => {
+                let mut set = HashSet::with_capacity(items.len());
+                for item in items {
+                    set.insert(T::from_redis_value(item)?);
+                }
+                Ok(set)
+            }
+            Value::Nil => Ok(HashSet::new()),
+            other => Err(RedisError::Type(
+                format!(
+                "cannot convert {:?} to HashSet",
+                other
+            ),
+            )),
+        }
+    }
+}
+
+impl<A: FromRedisValue, B: FromRedisValue> FromRedisValue for (A, B) {
+    fn from_redis_value(v: Value) -> RedisResult<(A, B)> {
+        match v.into_result()? {
+            Value::Array(items) if items.len() == 2 => {
+                let mut it = items.into_iter();
+                let a = A::from_redis_value(it.next().unwrap())?;
+                let b = B::from_redis_value(it.next().unwrap())?;
+                Ok((a, b))
+            }
+            other => Err(RedisError::Type(
+                format!(
+                "expected 2-element array for tuple, got {:?}",
+                other
+            ),
+            )),
+        }
+    }
+}
+
+impl<A: FromRedisValue, B: FromRedisValue, C: FromRedisValue> FromRedisValue for (A, B, C) {
+    fn from_redis_value(v: Value) -> RedisResult<(A, B, C)> {
+        match v.into_result()? {
+            Value::Array(items) if items.len() == 3 => {
+                let mut it = items.into_iter();
+                let a = A::from_redis_value(it.next().unwrap())?;
+                let b = B::from_redis_value(it.next().unwrap())?;
+                let c = C::from_redis_value(it.next().unwrap())?;
+                Ok((a, b, c))
+            }
+            other => Err(RedisError::Type(
+                format!(
+                "expected 3-element array for tuple, got {:?}",
+                other
+            ),
+            )),
+        }
+    }
+}
+
+/// Optional expiration mode for [`SetOptions`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SetExpiry {
+    /// Expire after `N` seconds (`EX`).
+    Ex(u64),
+    /// Expire after `N` milliseconds (`PX`).
+    Px(u64),
+    /// Expire at Unix timestamp in seconds (`EXAT`).
+    ExAt(u64),
+    /// Expire at Unix timestamp in milliseconds (`PXAT`).
+    PxAt(u64),
+    /// Retain any existing TTL (`KEEPTTL`).
+    KeepTtl,
+}
+
+/// Conditional write guard for [`SetOptions`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ExistenceCheck {
+    /// Only set the key if it does not already exist (`NX`).
+    Nx,
+    /// Only set the key if it already exists (`XX`).
+    Xx,
+}
+
+/// Options for the Redis `SET` command (`EX`, `PX`, `NX`, `XX`, `GET`, `KEEPTTL`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SetOptions {
+    /// Optional conditional check (`NX` or `XX`).
+    pub condition: Option<ExistenceCheck>,
+    /// Optional expiration mode.
+    pub expiry: Option<SetExpiry>,
+    /// If `true`, return the previous value stored at the key (`GET`).
+    pub get: bool,
+}
+
+impl SetOptions {
+    /// Creates an empty [`SetOptions`] with no modifiers.
+    pub fn new() -> SetOptions {
+        SetOptions::default()
+    }
+
+    /// Sets `NX` (only set if key does not exist).
+    pub fn nx(mut self) -> SetOptions {
+        self.condition = Some(ExistenceCheck::Nx);
+        self
+    }
+
+    /// Sets `XX` (only set if key already exists).
+    pub fn xx(mut self) -> SetOptions {
+        self.condition = Some(ExistenceCheck::Xx);
+        self
+    }
+
+    /// Sets expiration in seconds (`EX`).
+    pub fn ex(mut self, seconds: u64) -> SetOptions {
+        self.expiry = Some(SetExpiry::Ex(seconds));
+        self
+    }
+
+    /// Sets expiration in milliseconds (`PX`).
+    pub fn px(mut self, millis: u64) -> SetOptions {
+        self.expiry = Some(SetExpiry::Px(millis));
+        self
+    }
+
+    /// Sets Unix timestamp expiration in seconds (`EXAT`).
+    pub fn ex_at(mut self, unix_seconds: u64) -> SetOptions {
+        self.expiry = Some(SetExpiry::ExAt(unix_seconds));
+        self
+    }
+
+    /// Sets Unix timestamp expiration in milliseconds (`PXAT`).
+    pub fn px_at(mut self, unix_millis: u64) -> SetOptions {
+        self.expiry = Some(SetExpiry::PxAt(unix_millis));
+        self
+    }
+
+    /// Retains existing TTL (`KEEPTTL`).
+    pub fn keep_ttl(mut self) -> SetOptions {
+        self.expiry = Some(SetExpiry::KeepTtl);
+        self
+    }
+
+    /// Requests the previous value stored at the key (`GET`).
+    pub fn get(mut self) -> SetOptions {
+        self.get = true;
+        self
+    }
+}
+
+/// Result of a single `SCAN` / `HSCAN` / `SSCAN` iteration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScanPage<T> {
+    /// Next cursor to pass to the subsequent scan call (`0` means iteration is complete).
+    pub cursor: u64,
+    /// Items returned in this batch.
+    pub items: Vec<T>,
+}
+
+/// A single Redis Stream entry returned by `XRANGE` or `XREAD`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StreamEntry {
+    /// Entry ID (e.g. `"1700000000000-0"`).
+    pub id: String,
+    /// Ordered field-value pairs stored in the entry.
+    pub fields: Vec<(String, Value)>,
+}
+
+/// JSON wrapper enabling direct serialization/deserialization of `serde` structs as Redis strings
+/// (requires the `json` feature).
+#[cfg(feature = "json")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Json<T>(pub T);
+
+#[cfg(feature = "json")]
+impl<T: serde::Serialize> ToRedisArgs for Json<T> {
+    fn write_redis_args(&self, out: &mut Vec<Vec<u8>>) {
+        let encoded = json::to_string(&self.0).unwrap_or_else(|_| "null".to_string());
+        out.push(encoded.into_bytes());
+    }
+}
+
+#[cfg(feature = "json")]
+impl<T: serde::de::DeserializeOwned> FromRedisValue for Json<T> {
+    fn from_redis_value(v: Value) -> RedisResult<Json<T>> {
+        let s = String::from_redis_value(v)?;
+        let parsed: T = json::from_str(s.as_str())
+            .map_err(|e| RedisError::Type(format!("JSON decode error: {}", e)))?;
+        Ok(Json(parsed))
+    }
+}

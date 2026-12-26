@@ -1,0 +1,694 @@
+//! Async Redis client, standalone [`Connection`], concurrent [`MultiplexedConnection`], and
+//! built-in [`Pool`] / [`PooledConnection`].
+
+use std::{
+    collections::VecDeque,
+    io::{
+        self, AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf,
+        aio::{ReadHalf, WriteHalf, split},
+    },
+    marker::Unpin,
+    net::TcpStream,
+    ops::Drop,
+    pin::Pin,
+    sync::{
+        Arc, Mutex as StdMutex,
+        aio::{Semaphore, mpsc, oneshot},
+    },
+    task::{Context, Poll, spawn},
+    time::{Duration, timeout},
+};
+
+use crate::{
+    cmd::{Cmd, RedisConn, cmd},
+    config::{ConnectionInfo, PoolConfig, Protocol},
+    error::{RedisError, RedisResult},
+    pubsub::PubSub,
+    resp::{RespReader, Value},
+};
+
+/// Underlying async transport stream (plain TCP or TLS over TCP).
+#[cfg(feature = "tls")]
+pub(crate) enum Stream {
+    Tcp(TcpStream),
+    Tls(Box<tls::TlsStream<TcpStream>>),
+}
+
+#[cfg(not(feature = "tls"))]
+pub(crate) enum Stream {
+    Tcp(TcpStream),
+}
+
+impl Unpin for Stream {}
+
+#[cfg(feature = "tls")]
+impl AsyncRead for Stream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Stream::Tcp(s) => Pin::new(s).poll_read(cx, buf),
+            Stream::Tls(s) => Pin::new(&mut **s).poll_read(cx, buf),
+        }
+    }
+}
+
+#[cfg(not(feature = "tls"))]
+impl AsyncRead for Stream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Stream::Tcp(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+#[cfg(feature = "tls")]
+impl AsyncWrite for Stream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Stream::Tcp(s) => Pin::new(s).poll_write(cx, buf),
+            Stream::Tls(s) => Pin::new(&mut **s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Stream::Tcp(s) => Pin::new(s).poll_flush(cx),
+            Stream::Tls(s) => Pin::new(&mut **s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Stream::Tcp(s) => Pin::new(s).poll_shutdown(cx),
+            Stream::Tls(s) => Pin::new(&mut **s).poll_shutdown(cx),
+        }
+    }
+}
+
+#[cfg(not(feature = "tls"))]
+impl AsyncWrite for Stream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Stream::Tcp(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Stream::Tcp(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Stream::Tcp(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+/// Entry point for opening standalone, multiplexed, pooled, or Pub/Sub connections to a Redis
+/// server.
+///
+/// # Examples
+///
+/// ```fero,no_run
+/// use redis::{Client, Commands};
+///
+/// async fn demo() -> redis::RedisResult<()> {
+///     let client = Client::open("redis://127.0.0.1:6379/")?;
+///     let mut conn = client.get_connection().await?;
+///     conn.set("hello", "fero").await?;
+///     let val: String = conn.get("hello").await?;
+///     println!("{}", val);
+///     Ok(())
+/// }
+/// ```
+#[derive(Clone, Debug)]
+pub struct Client {
+    info: ConnectionInfo,
+}
+
+impl Client {
+    /// Parses a Redis URL (`redis://...` or `rediss://...`) and constructs a [`Client`].
+    pub fn open(url: &str) -> RedisResult<Client> {
+        let info = ConnectionInfo::parse(url)?;
+        Ok(Client { info })
+    }
+
+    /// Constructs a [`Client`] directly from a [`ConnectionInfo`].
+    pub fn from_info(info: ConnectionInfo) -> Client {
+        Client { info }
+    }
+
+    /// Returns a reference to the client's [`ConnectionInfo`].
+    pub fn connection_info(&self) -> &ConnectionInfo {
+        &self.info
+    }
+
+    /// Opens a dedicated async [`Connection`], completing TLS, authentication, protocol
+    /// negotiation (`HELLO 3` if RESP3), database selection, and client naming.
+    pub async fn get_connection(&self) -> RedisResult<Connection> {
+        Connection::connect(&self.info).await
+    }
+
+    /// Opens a cloneable, concurrency-safe [`MultiplexedConnection`] sharing one underlying
+    /// TCP/TLS socket via an async background I/O driver.
+    pub async fn get_multiplexed_connection(&self) -> RedisResult<MultiplexedConnection> {
+        let conn = self.get_connection().await?;
+        Ok(MultiplexedConnection::from_connection(conn))
+    }
+
+    /// Opens a dedicated [`PubSub`] connection for channel and pattern subscriptions.
+    pub async fn get_pubsub(&self) -> RedisResult<PubSub> {
+        let conn = self.get_connection().await?;
+        Ok(conn.into_pubsub())
+    }
+
+    /// Creates a [`Pool`] using this client's configuration and `config`.
+    pub fn pool(&self, config: PoolConfig) -> Pool {
+        Pool::new(self.clone(), config)
+    }
+}
+
+/// A single dedicated async Redis connection.
+///
+/// Implements [`RedisConn`] and therefore all high-level [`crate::Commands`] methods. Best suited
+/// for blocking commands (`BLPOP`/`BRPOP`), `WATCH`/`MULTI`/`EXEC` transactions, or single-task
+/// usage. For concurrent sharing across tasks, prefer [`MultiplexedConnection`] or [`Pool`].
+pub struct Connection {
+    reader: RespReader<ReadHalf<Stream>>,
+    writer: WriteHalf<Stream>,
+    response_timeout: Option<Duration>,
+    write_buf: Vec<u8>,
+}
+
+impl Connection {
+    pub(crate) async fn connect(info: &ConnectionInfo) -> RedisResult<Connection> {
+        let addr = info.addr_string();
+        let tcp = match info.connect_timeout {
+            Some(dur) => timeout(dur, TcpStream::connect(addr.as_str()))
+                .await
+                .map_err(|_| RedisError::Timeout(format!("timed out connecting to {}", addr)))??,
+            None => TcpStream::connect(addr.as_str()).await?,
+        };
+        let _ = tcp.set_nodelay(true);
+
+        let stream = if info.tls {
+            connect_tls(info, tcp).await?
+        } else {
+            Stream::Tcp(tcp)
+        };
+
+        let (rd, wr) = split(stream);
+        let mut conn = Connection {
+            reader: RespReader::new(rd),
+            writer: wr,
+            response_timeout: info.response_timeout,
+            write_buf: Vec::with_capacity(1024),
+        };
+
+        conn.initialize(info).await?;
+        Ok(conn)
+    }
+
+    async fn initialize(&mut self, info: &ConnectionInfo) -> RedisResult<()> {
+        match info.protocol {
+            Protocol::Resp3 => {
+                let mut hello = cmd("HELLO").arg(3);
+                if let Some(ref pass) = info.password {
+                    let user = info.username.as_deref().unwrap_or("default");
+                    hello = hello.arg("AUTH").arg(user).arg(pass.as_str());
+                }
+                if let Some(ref name) = info.client_name {
+                    hello = hello.arg("SETNAME").arg(name.as_str());
+                }
+                hello.exec(self).await?;
+            }
+            Protocol::Resp2 => {
+                if let Some(ref pass) = info.password {
+                    let auth = match info.username {
+                        Some(ref user) => cmd("AUTH").arg(user.as_str()).arg(pass.as_str()),
+                        None => cmd("AUTH").arg(pass.as_str()),
+                    };
+                    auth.exec(self).await?;
+                }
+                if let Some(ref name) = info.client_name {
+                    cmd("CLIENT")
+                        .arg("SETNAME")
+                        .arg(name.as_str())
+                        .exec(self)
+                        .await?;
+                }
+            }
+        }
+
+        if info.db != 0 {
+            cmd("SELECT").arg(info.db).exec(self).await?;
+        }
+        Ok(())
+    }
+
+    /// Converts this connection into a [`PubSub`] subscriber handle.
+    pub fn into_pubsub(self) -> PubSub {
+        PubSub::from_parts(self.reader, self.writer)
+    }
+
+    /// Reads the next non-push RESP value from the underlying stream (skipping unsolicited
+    /// RESP3 push frames on normal command connections).
+    async fn read_reply(&mut self) -> RedisResult<Value> {
+        let response_timeout = self.response_timeout;
+        let fut = async {
+            loop {
+                match self.reader.read_value().await? {
+                    Some(Value::Push { .. }) => continue,
+                    Some(val) => return Ok(val),
+                    None => {
+                        return Err(RedisError::Closed(
+                            "Redis server closed the connection".to_string(),
+                        ));
+                    }
+                }
+            }
+        };
+        match response_timeout {
+            Some(dur) => timeout(dur, fut).await.map_err(|_| {
+                RedisError::Timeout("timed out waiting for Redis reply".to_string())
+            })?,
+            None => fut.await,
+        }
+    }
+
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        RespReader<ReadHalf<Stream>>,
+        WriteHalf<Stream>,
+        Option<Duration>,
+    ) {
+        (self.reader, self.writer, self.response_timeout)
+    }
+}
+
+impl RedisConn for Connection {
+    async fn send_cmd(&mut self, command: &Cmd) -> RedisResult<Value> {
+        self.write_buf.clear();
+        command.encode_into(&mut self.write_buf);
+        self.writer.write_all(self.write_buf.as_slice()).await?;
+        self.writer.flush().await?;
+        self.read_reply().await
+    }
+
+    async fn send_pipeline(&mut self, cmds: &[Cmd]) -> RedisResult<Vec<Value>> {
+        if cmds.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.write_buf.clear();
+        for c in cmds {
+            c.encode_into(&mut self.write_buf);
+        }
+        self.writer.write_all(self.write_buf.as_slice()).await?;
+        self.writer.flush().await?;
+
+        let mut replies = Vec::with_capacity(cmds.len());
+        for _ in 0..cmds.len() {
+            replies.push(self.read_reply().await?);
+        }
+        Ok(replies)
+    }
+}
+
+#[cfg(feature = "tls")]
+async fn connect_tls(info: &ConnectionInfo, tcp: TcpStream) -> RedisResult<Stream> {
+    let connector = match info.tls_connector {
+        Some(ref c) => c.clone(),
+        None => tls::TlsConnector::new()
+            .map_err(|e| RedisError::Tls(format!("TLS connector init failed: {}", e)))?,
+    };
+    let host = info.host.clone();
+    let connect_timeout = info.connect_timeout;
+    // Isolate the large TLS handshake future onto a spawned heap task so callers of
+    // `Connection::connect` and `ClusterConnection` keep tiny async stack frames.
+    spawn(async move {
+        let tls_stream = match connect_timeout {
+            Some(dur) => timeout(dur, connector.connect(host.as_str(), tcp))
+                .await
+                .map_err(|_| RedisError::Timeout(format!("TLS handshake timed out for {}", host)))?
+                .map_err(|e| RedisError::Tls(format!("TLS handshake failed: {}", e)))?,
+            None => connector
+                .connect(host.as_str(), tcp)
+                .await
+                .map_err(|e| RedisError::Tls(format!("TLS handshake failed: {}", e)))?,
+        };
+        Ok(Stream::Tls(Box::new(tls_stream)))
+    })
+    .await
+    .map_err(|_| RedisError::Closed("TLS handshake task aborted".to_string()))?
+}
+
+#[cfg(not(feature = "tls"))]
+async fn connect_tls(_info: &ConnectionInfo, _tcp: TcpStream) -> RedisResult<Stream> {
+    std::future::ready(Err(RedisError::Tls(
+        "TLS (`rediss://`) requires the `tls` crate feature".to_string(),
+    )))
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// MultiplexedConnection
+// ---------------------------------------------------------------------------
+
+struct MuxRequest {
+    payload: Vec<u8>,
+    expected_replies: usize,
+    reply_tx: oneshot::Sender<RedisResult<Vec<Value>>>,
+}
+
+/// A cheap-to-clone, concurrency-safe async Redis connection that pipelines concurrent requests
+/// over a single underlying TCP/TLS socket.
+///
+/// Cloning a [`MultiplexedConnection`] shares the same background driver task and socket without
+/// opening new TCP connections. Avoid running blocking commands (`BLPOP`/`BRPOP`) or `WATCH`/
+/// `MULTI` across shared clones; use [`Connection`] or [`Pool`] for isolated session state.
+#[derive(Clone)]
+pub struct MultiplexedConnection {
+    tx: mpsc::UnboundedSender<MuxRequest>,
+    response_timeout: Option<Duration>,
+}
+
+impl MultiplexedConnection {
+    pub(crate) fn from_connection(conn: Connection) -> MultiplexedConnection {
+        let (reader, writer, response_timeout) = conn.into_parts();
+        let (tx, rx) = mpsc::unbounded_channel::<MuxRequest>();
+        spawn(run_mux_driver(reader, writer, rx));
+        MultiplexedConnection {
+            tx,
+            response_timeout,
+        }
+    }
+
+    async fn dispatch(&self, payload: Vec<u8>, expected_replies: usize) -> RedisResult<Vec<Value>> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(MuxRequest {
+                payload,
+                expected_replies,
+                reply_tx,
+            })
+            .map_err(|_| {
+                RedisError::Closed("multiplexed Redis connection driver stopped".to_string())
+            })?;
+
+        let recv_res = match self.response_timeout {
+            Some(dur) => timeout(dur, reply_rx).await.map_err(|_| {
+                RedisError::Timeout("timed out waiting for multiplexed Redis reply".to_string())
+            })?,
+            None => reply_rx.await,
+        };
+        match recv_res {
+            Ok(res) => res,
+            Err(_) => Err(RedisError::Closed(
+                "multiplexed Redis connection closed before reply".to_string(),
+            )),
+        }
+    }
+}
+
+impl RedisConn for MultiplexedConnection {
+    async fn send_cmd(&mut self, command: &Cmd) -> RedisResult<Value> {
+        let mut payload = Vec::with_capacity(128);
+        command.encode_into(&mut payload);
+        let mut replies = self.dispatch(payload, 1).await?;
+        replies.pop().ok_or_else(|| {
+            RedisError::Protocol("missing reply from multiplexed connection".to_string())
+        })
+    }
+
+    async fn send_pipeline(&mut self, cmds: &[Cmd]) -> RedisResult<Vec<Value>> {
+        if cmds.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut payload = Vec::with_capacity(cmds.len() * 64);
+        for c in cmds {
+            c.encode_into(&mut payload);
+        }
+        self.dispatch(payload, cmds.len()).await
+    }
+}
+
+async fn run_mux_driver(
+    mut reader: RespReader<ReadHalf<Stream>>,
+    mut writer: WriteHalf<Stream>,
+    mut rx: mpsc::UnboundedReceiver<MuxRequest>,
+) {
+    let (in_flight_tx, mut in_flight_rx) =
+        mpsc::unbounded_channel::<(usize, oneshot::Sender<RedisResult<Vec<Value>>>)>();
+
+    // Reader task decodes replies strictly in FIFO request order.
+    let reader_task = spawn(async move {
+        while let Some((count, reply_tx)) = in_flight_rx.recv().await {
+            let mut batch = Vec::with_capacity(count);
+            let mut failed: Option<RedisError> = None;
+            for _ in 0..count {
+                loop {
+                    match reader.read_value().await {
+                        Ok(Some(Value::Push { .. })) => continue,
+                        Ok(Some(val)) => {
+                            batch.push(val);
+                            break;
+                        }
+                        Ok(None) => {
+                            failed = Some(RedisError::Closed(
+                                "Redis server closed the connection".to_string(),
+                            ));
+                            break;
+                        }
+                        Err(e) => {
+                            failed = Some(e);
+                            break;
+                        }
+                    }
+                }
+                if failed.is_some() {
+                    break;
+                }
+            }
+            if let Some(err) = failed {
+                let _ = reply_tx.send(Err(err));
+                // Fail any remaining queued waiters so callers don't hang.
+                while let Some((_, tx_rem)) = in_flight_rx.recv().await {
+                    let _ = tx_rem.send(Err(RedisError::Closed(
+                        "Redis multiplexed connection failed".to_string(),
+                    )));
+                }
+                break;
+            }
+            let _ = reply_tx.send(Ok(batch));
+        }
+    });
+
+    // Writer loop coalesces all immediately queued requests into one write/flush batch.
+    let mut write_buf: Vec<u8> = Vec::with_capacity(4096);
+    while let Some(first) = rx.recv().await {
+        write_buf.clear();
+        write_buf.extend_from_slice(first.payload.as_slice());
+        if in_flight_tx
+            .send((first.expected_replies, first.reply_tx))
+            .is_err()
+        {
+            break;
+        }
+        while let Ok(next) = rx.try_recv() {
+            write_buf.extend_from_slice(next.payload.as_slice());
+            if in_flight_tx
+                .send((next.expected_replies, next.reply_tx))
+                .is_err()
+            {
+                break;
+            }
+        }
+        if writer.write_all(write_buf.as_slice()).await.is_err() || writer.flush().await.is_err() {
+            break;
+        }
+    }
+
+    drop(in_flight_tx);
+    let _ = reader_task.await;
+}
+
+// ---------------------------------------------------------------------------
+// Connection Pool
+// ---------------------------------------------------------------------------
+
+struct PoolInner {
+    client: Client,
+    config: PoolConfig,
+    permits: Semaphore,
+    idle: StdMutex<VecDeque<Connection>>,
+}
+
+/// Built-in async Redis connection pool with bounded concurrency and automatic RAII return.
+///
+/// Cloneable and safe to share across async tasks. Calling [`Pool::get`] checks out a
+/// [`PooledConnection`] that automatically returns its healthy connection to the pool on drop.
+#[derive(Clone)]
+pub struct Pool {
+    inner: Arc<PoolInner>,
+}
+
+impl Pool {
+    /// Creates a new [`Pool`] for `client` with `config`.
+    pub fn new(client: Client, config: PoolConfig) -> Pool {
+        let max_size = config.max_size.max(1);
+        Pool {
+            inner: Arc::new(PoolInner {
+                client,
+                config: PoolConfig {
+                    max_size,
+                    wait_timeout: config.wait_timeout,
+                    test_on_checkout: config.test_on_checkout,
+                },
+                permits: Semaphore::new(max_size),
+                idle: StdMutex::new(VecDeque::with_capacity(max_size)),
+            }),
+        }
+    }
+
+    /// Returns the configured maximum pool size.
+    pub fn max_size(&self) -> usize {
+        self.inner.config.max_size
+    }
+
+    /// Returns the number of idle connections currently cached in the pool.
+    pub fn idle_count(&self) -> usize {
+        self.inner.idle.lock().unwrap().len()
+    }
+
+    /// Checks out a [`PooledConnection`], reusing an idle connection or opening a new one up to
+    /// `max_size`.
+    pub async fn get(&self) -> RedisResult<PooledConnection> {
+        let acquired = match self.inner.config.wait_timeout {
+            Some(dur) => timeout(dur, self.inner.permits.acquire())
+                .await
+                .map_err(|_| {
+                    RedisError::Timeout("timed out waiting for Redis pool connection".to_string())
+                })?,
+            None => self.inner.permits.acquire().await,
+        };
+        let permit =
+            acquired.map_err(|_| RedisError::Closed("Redis connection pool closed".to_string()))?;
+        // Convert borrowed permit into manual permit accounting released in PooledConnection::drop.
+        permit.forget();
+
+        let maybe_conn = { self.inner.idle.lock().unwrap().pop_front() };
+        if let Some(mut conn) = maybe_conn {
+            if self.inner.config.test_on_checkout {
+                if cmd("PING").exec(&mut conn).await.is_ok() {
+                    return Ok(PooledConnection {
+                        pool: self.inner.clone(),
+                        conn: Some(conn),
+                        broken: false,
+                    });
+                }
+            } else {
+                return Ok(PooledConnection {
+                    pool: self.inner.clone(),
+                    conn: Some(conn),
+                    broken: false,
+                });
+            }
+        }
+
+        match self.inner.client.get_connection().await {
+            Ok(conn) => Ok(PooledConnection {
+                pool: self.inner.clone(),
+                conn: Some(conn),
+                broken: false,
+            }),
+            Err(e) => {
+                self.inner.permits.add_permits(1);
+                Err(e)
+            }
+        }
+    }
+}
+
+/// An active connection checked out from a [`Pool`].
+///
+/// Automatically returns the underlying [`Connection`] to the pool when dropped unless a
+/// transport error occurred or [`PooledConnection::mark_broken`] was called.
+pub struct PooledConnection {
+    pool: Arc<PoolInner>,
+    conn: Option<Connection>,
+    broken: bool,
+}
+
+impl PooledConnection {
+    /// Marks this connection as broken so it will be discarded instead of returned to the pool
+    /// on drop.
+    pub fn mark_broken(&mut self) {
+        self.broken = true;
+    }
+
+    fn conn_mut(&mut self) -> &mut Connection {
+        self.conn
+            .as_mut()
+            .expect("pooled connection must be present before drop")
+    }
+}
+
+impl RedisConn for PooledConnection {
+    async fn send_cmd(&mut self, command: &Cmd) -> RedisResult<Value> {
+        let res = self.conn_mut().send_cmd(command).await;
+        if let Err(ref e) = res
+            && matches!(
+                e,
+                RedisError::Io(_) | RedisError::Closed(_) | RedisError::Timeout(_) | RedisError::Protocol(_)
+            )
+        {
+            self.broken = true;
+        }
+        res
+    }
+
+    async fn send_pipeline(&mut self, cmds: &[Cmd]) -> RedisResult<Vec<Value>> {
+        let res = self.conn_mut().send_pipeline(cmds).await;
+        if let Err(ref e) = res
+            && matches!(
+                e,
+                RedisError::Io(_) | RedisError::Closed(_) | RedisError::Timeout(_) | RedisError::Protocol(_)
+            )
+        {
+            self.broken = true;
+        }
+        res
+    }
+}
+
+impl Drop for PooledConnection {
+    fn drop(&mut self) {
+        if !self.broken
+            && let Some(conn) = self.conn.take()
+        {
+            let mut idle = self.pool.idle.lock().unwrap();
+            if idle.len() < self.pool.config.max_size {
+                idle.push_back(conn);
+            }
+        }
+        self.pool.permits.add_permits(1);
+    }
+}

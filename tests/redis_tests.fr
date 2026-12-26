@@ -1,0 +1,1166 @@
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::{Arc, Mutex as StdMutex, aio::mpsc},
+    task::spawn,
+    time::Duration,
+};
+
+use redis::{
+    Client, ClusterConfig, Commands, ConnectionInfo, PoolConfig, Protocol, RedisError, Script,
+    ServerErrorKind, SetOptions, Value,
+    cluster::{ClusterClient, key_slot},
+    cmd, encode_value_into, pipe,
+};
+
+// ---------------------------------------------------------------------------
+// In-process mock Redis / Cluster RESP2 & RESP3 server
+// ---------------------------------------------------------------------------
+
+struct MockStore {
+    strings: HashMap<String, String>,
+    hashes: HashMap<String, BTreeMap<String, String>>,
+    lists: HashMap<String, Vec<String>>,
+    sets: HashMap<String, BTreeMap<String, ()>>,
+    zsets: HashMap<String, BTreeMap<String, f64>>,
+    streams: HashMap<String, Vec<(String, Vec<(String, String)>)>>,
+    scripts: HashSet<String>,
+    subscribers: Vec<(String, bool, mpsc::UnboundedSender<Value>)>,
+    required_password: Option<String>,
+    // Cluster settings
+    slot_ranges: Vec<(u16, u16, String)>,
+    moved_overrides: HashMap<u16, String>,
+    ask_overrides: HashMap<u16, String>,
+    tryagain_once: HashSet<String>,
+    seen_asking: bool,
+    watch_abort_next_exec: bool,
+}
+
+impl MockStore {
+    fn new() -> MockStore {
+        MockStore {
+            strings: HashMap::new(),
+            hashes: HashMap::new(),
+            lists: HashMap::new(),
+            sets: HashMap::new(),
+            zsets: HashMap::new(),
+            streams: HashMap::new(),
+            scripts: HashSet::new(),
+            subscribers: Vec::new(),
+            required_password: None,
+            slot_ranges: Vec::new(),
+            moved_overrides: HashMap::new(),
+            ask_overrides: HashMap::new(),
+            tryagain_once: HashSet::new(),
+            seen_asking: false,
+            watch_abort_next_exec: false,
+        }
+    }
+}
+
+async fn start_mock_server(store: Arc<StdMutex<MockStore>>) -> (String, u16) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let port = addr.port();
+    let host_port = format!("127.0.0.1:{}", port);
+
+    spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let st = store.clone();
+            spawn(async move {
+                let _ = handle_mock_client(stream, st).await;
+            });
+        }
+    });
+
+    (host_port, port)
+}
+
+async fn read_resp_command(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    tmp: &mut [u8],
+) -> Option<Vec<String>> {
+    loop {
+        if let Some((args, consumed)) = try_parse_multibulk(buf.as_slice()) {
+            buf.drain(..consumed);
+            return Some(args);
+        }
+        match stream.read(tmp).await {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+        }
+    }
+}
+
+fn try_parse_multibulk(data: &[u8]) -> Option<(Vec<String>, usize)> {
+    let mut pos = 0usize;
+    if pos >= data.len() || data[pos] != b'*' {
+        return None;
+    }
+    let crlf = find_crlf(&data[pos..])?;
+    let count: usize = std::str::from_utf8(&data[pos + 1..pos + crlf])
+        .ok()?
+        .parse()
+        .ok()?;
+    pos += crlf + 2;
+
+    let mut args = Vec::with_capacity(count);
+    for _ in 0..count {
+        if pos >= data.len() || data[pos] != b'$' {
+            return None;
+        }
+        let len_crlf = find_crlf(&data[pos..])?;
+        let len: usize = std::str::from_utf8(&data[pos + 1..pos + len_crlf])
+            .ok()?
+            .parse()
+            .ok()?;
+        pos += len_crlf + 2;
+        if pos + len + 2 > data.len() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&data[pos..pos + len]).into_owned();
+        args.push(s);
+        pos += len + 2;
+    }
+    Some((args, pos))
+}
+
+fn find_crlf(data: &[u8]) -> Option<usize> {
+    if data.len() < 2 {
+        return None;
+    }
+    for i in 0..(data.len() - 1) {
+        if data[i] == b'\r' && data[i + 1] == b'\n' {
+            return Some(i);
+        }
+    }
+    None
+}
+
+async fn handle_mock_client(mut stream: TcpStream, store: Arc<StdMutex<MockStore>>) {
+    let mut buf = Vec::new();
+    let mut tmp = vec![0u8; 4096];
+    let mut authed = { store.lock().unwrap().required_password.is_none() };
+    let mut in_multi = false;
+    let mut queued: Vec<Vec<String>> = Vec::new();
+    let mut resp3 = false;
+    let mut asking_flag = false;
+
+    while let Some(args) = read_resp_command(&mut stream, &mut buf, tmp.as_mut_slice()).await {
+        if args.is_empty() {
+            continue;
+        }
+        let cmd_name = args[0].to_ascii_uppercase();
+
+        // Handle Pub/Sub subscription mode cleanly, accepting further SUBSCRIBE/PSUBSCRIBE
+        // commands.
+        if cmd_name == "SUBSCRIBE" || cmd_name == "PSUBSCRIBE" {
+            let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+            let mut sub_count = 0i64;
+            let mut pending_cmds = vec![args];
+
+            loop {
+                for sub_args in pending_cmds.drain(..) {
+                    let sub_cmd = sub_args[0].to_ascii_uppercase();
+                    let is_pattern = sub_cmd == "PSUBSCRIBE";
+                    let kind = if is_pattern {
+                        "psubscribe"
+                    } else {
+                        "subscribe"
+                    };
+                    {
+                        let mut st = store.lock().unwrap();
+                        for ch in sub_args.iter().skip(1) {
+                            st.subscribers.push((ch.clone(), is_pattern, tx.clone()));
+                        }
+                    }
+                    let mut out = Vec::new();
+                    for ch in sub_args.iter().skip(1) {
+                        sub_count += 1;
+                        let ack = if resp3 {
+                            Value::Push {
+                                kind: kind.to_string(),
+                                data: vec![
+                                    Value::BulkString(ch.as_bytes().to_vec()),
+                                    Value::Int(sub_count),
+                                ],
+                            }
+                        } else {
+                            Value::Array(
+                                vec![
+                                Value::BulkString(kind.as_bytes().to_vec()),
+                                Value::BulkString(ch.as_bytes().to_vec()),
+                                Value::Int(sub_count),
+                            ],
+                            )
+                        };
+                        encode_value_into(&ack, &mut out);
+                    }
+                    if stream.write_all(out.as_slice()).await.is_err()
+                        || stream.flush().await.is_err()
+                    {
+                        return;
+                    }
+                }
+
+                let next_read = read_resp_command(&mut stream, &mut buf, tmp.as_mut_slice());
+                let next_msg = rx.recv();
+                select {
+                    opt_cmd = next_read => match opt_cmd {
+                        Some(more) => pending_cmds.push(more),
+                        None => return,
+                    },
+                    opt_msg = next_msg => match opt_msg {
+                        Some(msg) => {
+                            let mut frame = Vec::new();
+                            encode_value_into(&msg, &mut frame);
+                            if stream.write_all(frame.as_slice()).await.is_err()
+                                || stream.flush().await.is_err()
+                            {
+                                return;
+                            }
+                        }
+                        None => return,
+                    },
+                }
+            }
+        }
+
+        let reply = if cmd_name == "HELLO" {
+            resp3 = args.get(1).map(|s| s.as_str()) == Some("3");
+            if let Some(auth_pos) = args.iter().position(|a| a.eq_ignore_ascii_case("AUTH")) {
+                let pass = args.get(auth_pos + 2).cloned().unwrap_or_default();
+                let req = store.lock().unwrap().required_password.clone();
+                if let Some(expected) = req {
+                    if pass != expected {
+                        Value::ServerError("WRONGPASS invalid credentials".to_string())
+                    } else {
+                        authed = true;
+                        Value::Map(
+                            vec![
+                            (
+                                Value::BulkString(b"proto".to_vec()),
+                                Value::Int(if resp3 { 3 } else { 2 }),
+                            ),
+                        ],
+                        )
+                    }
+                } else {
+                    authed = true;
+                    Value::Map(vec![(Value::BulkString(b"proto".to_vec()), Value::Int(3))])
+                }
+            } else {
+                Value::Map(
+                    vec![(
+                    Value::BulkString(b"proto".to_vec()),
+                    Value::Int(if resp3 { 3 } else { 2 }),
+                )],
+                )
+            }
+        } else if cmd_name == "AUTH" {
+            let pass = if args.len() >= 3 { &args[2] } else { &args[1] };
+            let req = store.lock().unwrap().required_password.clone();
+            match req {
+                Some(ref expected) if expected != pass => {
+                    Value::ServerError("WRONGPASS invalid password".to_string())
+                }
+                _ => {
+                    authed = true;
+                    Value::SimpleString("OK".to_string())
+                }
+            }
+        } else if !authed {
+            Value::ServerError("NOAUTH Authentication required".to_string())
+        } else if cmd_name == "ASKING" {
+            asking_flag = true;
+            store.lock().unwrap().seen_asking = true;
+            Value::SimpleString("OK".to_string())
+        } else if cmd_name == "MULTI" {
+            in_multi = true;
+            queued.clear();
+            Value::SimpleString("OK".to_string())
+        } else if cmd_name == "EXEC" {
+            in_multi = false;
+            let abort = {
+                let mut st = store.lock().unwrap();
+                let a = st.watch_abort_next_exec;
+                st.watch_abort_next_exec = false;
+                a
+            };
+            if abort {
+                queued.clear();
+                Value::Nil
+            } else {
+                let mut results = Vec::new();
+                for q in queued.drain(..) {
+                    results.push(exec_single_cmd(&q, &store, resp3, false));
+                }
+                Value::Array(results)
+            }
+        } else if in_multi {
+            queued.push(args);
+            Value::SimpleString("QUEUED".to_string())
+        } else {
+            let was_asking = asking_flag;
+            asking_flag = false;
+            exec_single_cmd(&args, &store, resp3, was_asking)
+        };
+
+        let mut out = Vec::new();
+        encode_value_into(&reply, &mut out);
+        if stream.write_all(out.as_slice()).await.is_err() || stream.flush().await.is_err() {
+            return;
+        }
+    }
+}
+
+fn exec_single_cmd(
+    args: &[String],
+    store: &Arc<StdMutex<MockStore>>,
+    resp3: bool,
+    was_asking: bool,
+) -> Value {
+    let cmd_name = args[0].to_ascii_uppercase();
+    let mut st = store.lock().unwrap();
+
+    // Cluster redirect simulation on keyed commands.
+    if !was_asking
+        && args.len() >= 2
+        && matches!(
+            cmd_name.as_str(),
+            "GET" | "SET" | "DEL" | "INCRBY" | "HSET" | "HGET"
+        )
+    {
+        let key = &args[1];
+        if st.tryagain_once.remove(key.as_str()) {
+            return Value::ServerError(
+                "TRYAGAIN Multiple keys request during rehashing".to_string(),
+            );
+        }
+        let slot = key_slot(key.as_bytes());
+        if let Some(target) = st.moved_overrides.get(&slot) {
+            return Value::ServerError(format!("MOVED {} {}", slot, target));
+        }
+        if let Some(target) = st.ask_overrides.get(&slot) {
+            return Value::ServerError(format!("ASK {} {}", slot, target));
+        }
+    }
+
+    match cmd_name.as_str() {
+        "PING" => Value::SimpleString("PONG".to_string()),
+        "ECHO" => Value::BulkString(args[1].as_bytes().to_vec()),
+        "SELECT" | "CLIENT" | "WATCH" | "UNWATCH" => Value::SimpleString("OK".to_string()),
+        "DBSIZE" => Value::Int(st.strings.len() as i64),
+        "FLUSHDB" => {
+            st.strings.clear();
+            st.hashes.clear();
+            st.lists.clear();
+            st.sets.clear();
+            st.zsets.clear();
+            st.streams.clear();
+            Value::SimpleString("OK".to_string())
+        }
+        "SET" => {
+            let key = args[1].clone();
+            let val = args[2].clone();
+            let has_nx = args.iter().skip(3).any(|a| a.eq_ignore_ascii_case("NX"));
+            let has_xx = args.iter().skip(3).any(|a| a.eq_ignore_ascii_case("XX"));
+            let has_get = args.iter().skip(3).any(|a| a.eq_ignore_ascii_case("GET"));
+            let old = st.strings.get(&key).cloned();
+            if has_nx && old.is_some() {
+                return Value::Nil;
+            }
+            if has_xx && old.is_none() {
+                return Value::Nil;
+            }
+            st.strings.insert(key, val);
+            if has_get {
+                old.map_or(Value::Nil, |prev| Value::BulkString(prev.into_bytes()))
+            } else {
+                Value::SimpleString("OK".to_string())
+            }
+        }
+        "GET" => st
+            .strings
+            .get(&args[1])
+            .map_or(Value::Nil, |v| Value::BulkString(v.as_bytes().to_vec())),
+        "GETDEL" => st
+            .strings
+            .remove(&args[1])
+            .map_or(Value::Nil, |v| Value::BulkString(v.into_bytes())),
+        "MSET" => {
+            let mut i = 1usize;
+            while i + 1 < args.len() {
+                st.strings.insert(args[i].clone(), args[i + 1].clone());
+                i += 2;
+            }
+            Value::SimpleString("OK".to_string())
+        }
+        "MGET" => {
+            let mut out = Vec::new();
+            for k in args.iter().skip(1) {
+                match st.strings.get(k) {
+                    Some(v) => out.push(Value::BulkString(v.as_bytes().to_vec())),
+                    None => out.push(Value::Nil),
+                }
+            }
+            Value::Array(out)
+        }
+        "INCRBY" | "DECRBY" => {
+            let delta: i64 = args[2].parse().unwrap_or(0);
+            let signed_delta = if cmd_name == "DECRBY" { -delta } else { delta };
+            let cur: i64 = st
+                .strings
+                .get(&args[1])
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let next = cur + signed_delta;
+            st.strings.insert(args[1].clone(), next.to_string());
+            Value::Int(next)
+        }
+        "APPEND" => {
+            let entry = st.strings.entry(args[1].clone()).or_default();
+            entry.push_str(args[2].as_str());
+            Value::Int(entry.len() as i64)
+        }
+        "STRLEN" => Value::Int(st.strings.get(&args[1]).map_or(0, |s| s.len()) as i64),
+        "DEL" | "UNLINK" => {
+            let mut n = 0i64;
+            for k in args.iter().skip(1) {
+                if st.strings.remove(k).is_some()
+                    || st.hashes.remove(k).is_some()
+                    || st.lists.remove(k).is_some()
+                    || st.sets.remove(k).is_some()
+                    || st.zsets.remove(k).is_some()
+                    || st.streams.remove(k).is_some()
+                {
+                    n += 1;
+                }
+            }
+            Value::Int(n)
+        }
+        "EXISTS" => Value::Int(if st.strings.contains_key(&args[1]) {
+            1
+        } else {
+            0
+        }),
+        "EXPIRE" | "PEXPIRE" | "PERSIST" => Value::Int(1),
+        "TTL" => Value::Int(if st.strings.contains_key(&args[1]) {
+            60
+        } else {
+            -2
+        }),
+        "SCAN" => {
+            let mut keys: Vec<Value> = st
+                .strings
+                .keys()
+                .map(|k| Value::BulkString(k.as_bytes().to_vec()))
+                .collect();
+            keys.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+            Value::Array(vec![Value::BulkString(b"0".to_vec()), Value::Array(keys)])
+        }
+        "HSET" => {
+            let h = st.hashes.entry(args[1].clone()).or_default();
+            let mut added = 0i64;
+            let mut i = 2usize;
+            while i + 1 < args.len() {
+                if h.insert(args[i].clone(), args[i + 1].clone()).is_none() {
+                    added += 1;
+                }
+                i += 2;
+            }
+            Value::Int(added)
+        }
+        "HGET" => st
+            .hashes
+            .get(&args[1])
+            .and_then(|h| h.get(&args[2]))
+            .map_or(Value::Nil, |v| Value::BulkString(v.as_bytes().to_vec())),
+        "HGETALL" => {
+            let h = st.hashes.get(&args[1]);
+            if resp3 {
+                let mut pairs = Vec::new();
+                if let Some(map) = h {
+                    for (k, v) in map {
+                        pairs.push((
+                            Value::BulkString(k.as_bytes().to_vec()),
+                            Value::BulkString(v.as_bytes().to_vec()),
+                        ));
+                    }
+                }
+                Value::Map(pairs)
+            } else {
+                let mut items = Vec::new();
+                if let Some(map) = h {
+                    for (k, v) in map {
+                        items.push(Value::BulkString(k.as_bytes().to_vec()));
+                        items.push(Value::BulkString(v.as_bytes().to_vec()));
+                    }
+                }
+                Value::Array(items)
+            }
+        }
+        "HINCRBY" => {
+            let delta: i64 = args[3].parse().unwrap_or(0);
+            let h = st.hashes.entry(args[1].clone()).or_default();
+            let cur: i64 = h.get(&args[2]).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let next = cur + delta;
+            h.insert(args[2].clone(), next.to_string());
+            Value::Int(next)
+        }
+        "LPUSH" => {
+            let list = st.lists.entry(args[1].clone()).or_default();
+            list.insert(0, args[2].clone());
+            Value::Int(list.len() as i64)
+        }
+        "RPUSH" => {
+            let list = st.lists.entry(args[1].clone()).or_default();
+            list.push(args[2].clone());
+            Value::Int(list.len() as i64)
+        }
+        "LPOP" => {
+            if let Some(list) = st.lists.get_mut(&args[1])
+                && !list.is_empty()
+            {
+                Value::BulkString(list.remove(0).into_bytes())
+            } else {
+                Value::Nil
+            }
+        }
+        "RPOP" => st
+            .lists
+            .get_mut(&args[1])
+            .and_then(|l| l.pop())
+            .map_or(Value::Nil, |v| Value::BulkString(v.into_bytes())),
+        "LRANGE" => {
+            let items = st
+                .lists
+                .get(&args[1])
+                .map(|l| {
+                    l.iter()
+                        .map(|v| Value::BulkString(v.as_bytes().to_vec()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            Value::Array(items)
+        }
+        "LLEN" => Value::Int(st.lists.get(&args[1]).map_or(0, |l| l.len()) as i64),
+        "SADD" => {
+            let set = st.sets.entry(args[1].clone()).or_default();
+            let added = if set.insert(args[2].clone(), ()).is_none() {
+                1
+            } else {
+                0
+            };
+            Value::Int(added)
+        }
+        "SISMEMBER" => {
+            let present = st
+                .sets
+                .get(&args[1])
+                .map_or(false, |s| s.contains_key(&args[2]));
+            if resp3 {
+                Value::Boolean(present)
+            } else {
+                Value::Int(if present { 1 } else { 0 })
+            }
+        }
+        "SMEMBERS" => {
+            let items: Vec<Value> = st
+                .sets
+                .get(&args[1])
+                .map(|s| {
+                    s.keys()
+                        .map(|m| Value::BulkString(m.as_bytes().to_vec()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if resp3 {
+                Value::Set(items)
+            } else {
+                Value::Array(items)
+            }
+        }
+        "SCARD" => Value::Int(st.sets.get(&args[1]).map_or(0, |s| s.len()) as i64),
+        "ZADD" => {
+            let score: f64 = args[2].parse().unwrap_or(0.0);
+            let z = st.zsets.entry(args[1].clone()).or_default();
+            let added = if z.insert(args[3].clone(), score).is_none() {
+                1
+            } else {
+                0
+            };
+            Value::Int(added)
+        }
+        "ZSCORE" => match st.zsets.get(&args[1]).and_then(|z| z.get(&args[2])) {
+            Some(s) => {
+                if resp3 {
+                    Value::Double(*s)
+                } else {
+                    Value::BulkString(s.to_string().into_bytes())
+                }
+            }
+            None => Value::Nil,
+        },
+        "ZRANGE" => {
+            let withscores = args.iter().any(|a| a.eq_ignore_ascii_case("WITHSCORES"));
+            let mut pairs: Vec<(String, f64)> = st
+                .zsets
+                .get(&args[1])
+                .map(|z| z.iter().map(|(m, s)| (m.clone(), *s)).collect())
+                .unwrap_or_default();
+            pairs.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+            if withscores {
+                let mut out = Vec::new();
+                for (m, s) in pairs {
+                    out.push(Value::BulkString(m.into_bytes()));
+                    out.push(Value::BulkString(s.to_string().into_bytes()));
+                }
+                Value::Array(out)
+            } else {
+                Value::Array(
+                    pairs
+                        .into_iter()
+                        .map(|(m, _)| Value::BulkString(m.into_bytes()))
+                        .collect(),
+                )
+            }
+        }
+        "XADD" => {
+            let stream = st.streams.entry(args[1].clone()).or_default();
+            let id = if args[2] == "*" {
+                format!("1700000000000-{}", stream.len())
+            } else {
+                args[2].clone()
+            };
+            let mut fields = Vec::new();
+            let mut i = 3usize;
+            while i + 1 < args.len() {
+                fields.push((args[i].clone(), args[i + 1].clone()));
+                i += 2;
+            }
+            stream.push((id.clone(), fields));
+            Value::BulkString(id.into_bytes())
+        }
+        "XLEN" => Value::Int(st.streams.get(&args[1]).map_or(0, |s| s.len()) as i64),
+        "XRANGE" => {
+            let entries = st.streams.get(&args[1]).cloned().unwrap_or_default();
+            let mut out = Vec::new();
+            for (id, fields) in entries {
+                let mut flat = Vec::new();
+                for (k, v) in fields {
+                    flat.push(Value::BulkString(k.into_bytes()));
+                    flat.push(Value::BulkString(v.into_bytes()));
+                }
+                out.push(Value::Array(
+                    vec![
+                    Value::BulkString(id.into_bytes()),
+                    Value::Array(flat),
+                ],
+                ));
+            }
+            Value::Array(out)
+        }
+        "EVALSHA" => {
+            let sha = &args[1];
+            if !st.scripts.contains(sha.as_str()) {
+                Value::ServerError("NOSCRIPT No matching script. Please use EVAL.".to_string())
+            } else {
+                let key = args.get(3).cloned().unwrap_or_default();
+                let add: i64 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(1);
+                let cur: i64 = st
+                    .strings
+                    .get(&key)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let next = cur + add;
+                st.strings.insert(key, next.to_string());
+                Value::Int(next)
+            }
+        }
+        "EVAL" => {
+            let code = &args[1];
+            let script = Script::new(code.as_str());
+            st.scripts.insert(script.hash().to_string());
+            let key = args.get(3).cloned().unwrap_or_default();
+            let add: i64 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(1);
+            let cur: i64 = st
+                .strings
+                .get(&key)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let next = cur + add;
+            st.strings.insert(key, next.to_string());
+            Value::Int(next)
+        }
+        "PUBLISH" => {
+            let ch = &args[1];
+            let msg = &args[2];
+            let mut delivered = 0i64;
+            for (sub, is_pat, tx) in &st.subscribers {
+                let matched = if *is_pat {
+                    let prefix = sub.trim_end_matches('*');
+                    ch.starts_with(prefix)
+                } else {
+                    sub == ch
+                };
+                if matched {
+                    let frame = if *is_pat {
+                        Value::Array(
+                            vec![
+                            Value::BulkString(b"pmessage".to_vec()),
+                            Value::BulkString(sub.as_bytes().to_vec()),
+                            Value::BulkString(ch.as_bytes().to_vec()),
+                            Value::BulkString(msg.as_bytes().to_vec()),
+                        ],
+                        )
+                    } else {
+                        Value::Array(
+                            vec![
+                            Value::BulkString(b"message".to_vec()),
+                            Value::BulkString(ch.as_bytes().to_vec()),
+                            Value::BulkString(msg.as_bytes().to_vec()),
+                        ],
+                        )
+                    };
+                    if tx.send(frame).is_ok() {
+                        delivered += 1;
+                    }
+                }
+            }
+            Value::Int(delivered)
+        }
+        "CLUSTER" => {
+            if args.get(1).map(|s| s.to_ascii_uppercase()).as_deref() == Some("SLOTS") {
+                let mut arr = Vec::new();
+                for (start, end, hp) in &st.slot_ranges {
+                    let parts: Vec<&str> = hp.split(':').collect();
+                    let host = parts[0];
+                    let port: i64 = parts[1].parse().unwrap();
+                    arr.push(Value::Array(
+                        vec![
+                        Value::Int(*start as i64),
+                        Value::Int(*end as i64),
+                        Value::Array(vec![
+                            Value::BulkString(host.as_bytes().to_vec()),
+                            Value::Int(port),
+                        ]),
+                    ],
+                    ));
+                }
+                Value::Array(arr)
+            } else {
+                Value::SimpleString("OK".to_string())
+            }
+        }
+        other => Value::ServerError(format!("ERR unknown command '{}'", other)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Integration Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+async fn standalone_commands_resp2_and_resp3_auth() {
+    let store = Arc::new(StdMutex::new(MockStore::new()));
+    store.lock().unwrap().required_password = Some("s3cr3t".to_string());
+    let (_hp, port) = start_mock_server(store).await;
+
+    // 1. RESP2 with auth + db + client_name
+    let url2 = format!("redis://:s3cr3t@127.0.0.1:{}/1?client_name=fero-test", port);
+    let client2 = Client::open(url2.as_str()).unwrap();
+    let mut conn = client2.get_connection().await.unwrap();
+
+    assert_eq!(conn.ping().await.unwrap(), "PONG");
+    assert_eq!(conn.echo("hello").await.unwrap(), "hello");
+
+    // Strings & SetOptions
+    conn.set("k1", "v1").await.unwrap();
+    assert_eq!(conn.get::<_, String>("k1").await.unwrap(), "v1");
+    assert_eq!(conn.get::<_, Option<String>>("missing").await.unwrap(), None);
+    assert!(!conn.set_nx("k1", "v2").await.unwrap());
+    assert!(conn.set_nx("k2", "v2").await.unwrap());
+    let prev: Option<String> = conn
+        .set_options("k1", "v1_new", SetOptions::new().xx().get().ex(30))
+        .await
+        .unwrap();
+    assert_eq!(prev, Some("v1".to_string()));
+    assert_eq!(conn.incr("counter", 5).await.unwrap(), 5);
+    assert_eq!(conn.decr("counter", 2).await.unwrap(), 3);
+    assert_eq!(conn.append("k1", "!").await.unwrap(), 7);
+    assert_eq!(conn.strlen("k1").await.unwrap(), 7);
+    assert_eq!(conn.getdel::<_, Option<String>>("k2").await.unwrap(), Some("v2".to_string()));
+    assert!(!conn.exists("k2").await.unwrap());
+
+    conn.mset(&[("m1", "a"), ("m2", "b")]).await.unwrap();
+    let vals: Vec<Option<String>> = conn.mget(&["m1", "m2", "m3"]).await.unwrap();
+    assert_eq!(vals, vec![Some("a".to_string()), Some("b".to_string()), None]);
+
+    // Scan
+    let page = conn.scan(0, None, None).await.unwrap();
+    assert_eq!(page.cursor, 0);
+    assert!(page.items.contains(&"k1".to_string()));
+
+    // Hashes, Lists, Sets, ZSets, Streams
+    assert_eq!(conn.hset("user:1", "name", "alice").await.unwrap(), 1);
+    assert_eq!(conn.hincr("user:1", "score", 10).await.unwrap(), 10);
+    let hmap: HashMap<String, String> = conn.hgetall("user:1").await.unwrap();
+    assert_eq!(hmap.get("name").map(|s| s.as_str()), Some("alice"));
+    assert_eq!(hmap.get("score").map(|s| s.as_str()), Some("10"));
+
+    assert_eq!(conn.rpush("jobs", "j1").await.unwrap(), 1);
+    assert_eq!(conn.rpush("jobs", "j2").await.unwrap(), 2);
+    assert_eq!(conn.lpush("jobs", "j0").await.unwrap(), 3);
+    assert_eq!(conn.lrange::<_, String>("jobs", 0, -1).await.unwrap(), vec!["j0", "j1", "j2"]);
+    assert_eq!(conn.lpop::<_, Option<String>>("jobs").await.unwrap(), Some("j0".to_string()));
+    assert_eq!(conn.rpop::<_, Option<String>>("jobs").await.unwrap(), Some("j2".to_string()));
+
+    assert_eq!(conn.sadd("tags", "fero").await.unwrap(), 1);
+    assert_eq!(conn.sadd("tags", "redis").await.unwrap(), 1);
+    assert!(conn.sismember("tags", "fero").await.unwrap());
+    assert_eq!(conn.scard("tags").await.unwrap(), 2);
+
+    assert_eq!(conn.zadd("lb", 10.5, "alice").await.unwrap(), 1);
+    assert_eq!(conn.zadd("lb", 25.0, "bob").await.unwrap(), 1);
+    assert_eq!(conn.zscore("lb", "alice").await.unwrap(), Some(10.5));
+    let scored: Vec<(String, f64)> = conn.zrange_withscores("lb", 0, -1).await.unwrap();
+    assert_eq!(scored, vec![("alice".to_string(), 10.5), ("bob".to_string(), 25.0)]);
+
+    let id = conn
+        .xadd("events", "*", &[("type", "login"), ("user", "alice")])
+        .await
+        .unwrap();
+    assert!(!id.is_empty());
+    assert_eq!(conn.xlen("events").await.unwrap(), 1);
+    let entries = conn.xrange("events", "-", "+", None).await.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].id, id);
+
+    // 2. RESP3 connection with HELLO 3 AUTH
+    let url3 = format!("redis://default:s3cr3t@127.0.0.1:{}/?protocol=3", port);
+    let client3 = Client::open(url3.as_str()).unwrap();
+    let mut conn3 = client3.get_connection().await.unwrap();
+    assert_eq!(conn3.zscore("lb", "bob").await.unwrap(), Some(25.0));
+    assert!(conn3.sismember("tags", "redis").await.unwrap());
+    let h3: BTreeMap<String, String> = conn3.hgetall("user:1").await.unwrap();
+    assert_eq!(h3.get("name").map(|s| s.as_str()), Some("alice"));
+
+    // 3. Wrong password returns ServerErrorKind::WrongPass
+    let bad_url = format!("redis://:wrong@127.0.0.1:{}/", port);
+    let bad_client = Client::open(bad_url.as_str()).unwrap();
+    let bad_err = bad_client.get_connection().await.err().unwrap();
+    assert!(matches!(
+        bad_err.server_kind(),
+        Some(ServerErrorKind::WrongPass)
+    ));
+}
+
+#[test]
+async fn pipeline_atomic_transactions_and_lua_script() {
+    let store = Arc::new(StdMutex::new(MockStore::new()));
+    let (_hp, port) = start_mock_server(store.clone()).await;
+
+    let client = Client::open(format!("redis://127.0.0.1:{}/", port).as_str()).unwrap();
+    let mut conn = client.get_connection().await.unwrap();
+
+    // Non-atomic pipeline
+    let replies = pipe()
+        .set("p1", "10")
+        .incr("p1", 5)
+        .get("p1")
+        .query(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(replies.len(), 3);
+    assert_eq!(replies[1], Value::Int(15));
+    assert_eq!(replies[2].as_str(), Some("15"));
+
+    // Atomic MULTI/EXEC transaction
+    let tx_replies = pipe()
+        .atomic()
+        .incr("p1", 5)
+        .get("p1")
+        .query_atomic(&mut conn)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tx_replies[0], Value::Int(20));
+    assert_eq!(tx_replies[1].as_str(), Some("20"));
+
+    // WATCH abort returns Ok(None)
+    store.lock().unwrap().watch_abort_next_exec = true;
+    conn.watch(&["p1"]).await.unwrap();
+    let aborted = pipe()
+        .atomic()
+        .set("p1", "999")
+        .query_atomic(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(aborted, None);
+
+    // Lua Script: first call gets NOSCRIPT -> transparent EVAL fallback; second call hits EVALSHA!
+    let script = Script::new("return redis.call('INCRBY', KEYS[1], ARGV[1])");
+    let v1: i64 = script
+        .key("lua_cnt")
+        .arg(7)
+        .invoke(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(v1, 7);
+    assert!(store.lock().unwrap().scripts.contains(script.hash()));
+    let v2: i64 = script
+        .key("lua_cnt")
+        .arg(3)
+        .invoke(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(v2, 10);
+}
+
+#[test]
+async fn multiplexed_connection_pool_and_pubsub() {
+    let store = Arc::new(StdMutex::new(MockStore::new()));
+    let (_hp, port) = start_mock_server(store).await;
+
+    let client = Client::open(format!("redis://127.0.0.1:{}/", port).as_str()).unwrap();
+
+    // 1. Concurrent MultiplexedConnection across 16 tasks
+    let mux = client.get_multiplexed_connection().await.unwrap();
+    let mut handles = Vec::new();
+    for i in 0..16u32 {
+        let mut c = mux.clone();
+        handles.push(spawn(async move {
+            let key = format!("mux:{}", i);
+            let val = format!("val:{}", i);
+            c.set(key.as_str(), val.as_str()).await.unwrap();
+            let got: String = c.get(key.as_str()).await.unwrap();
+            assert_eq!(got, val);
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+
+    // 2. Built-in Pool reuse & checkout health check
+    let pool = client.pool(PoolConfig {
+        max_size: 4,
+        wait_timeout: Some(Duration::from_secs(2)),
+        test_on_checkout: true,
+    });
+    {
+        let mut pc = pool.get().await.unwrap();
+        pc.set("pooled", "yes").await.unwrap();
+    }
+    assert_eq!(pool.idle_count(), 1);
+    {
+        let mut pc = pool.get().await.unwrap();
+        assert_eq!(pc.get::<_, String>("pooled").await.unwrap(), "yes");
+        pc.mark_broken();
+    }
+    assert_eq!(pool.idle_count(), 0);
+
+    // 3. Pub/Sub (SUBSCRIBE + PSUBSCRIBE + PUBLISH)
+    let mut sub = client.get_pubsub().await.unwrap();
+    sub.subscribe("news").await.unwrap();
+    sub.psubscribe("alerts.*").await.unwrap();
+
+    let mut pub_conn = client.get_connection().await.unwrap();
+    // Give subscriber loop a tiny moment to register on mock server.
+    std::time::sleep(Duration::from_millis(20)).await;
+    let count1 = pub_conn.publish("news", "breaking").await.unwrap();
+    assert_eq!(count1, 1);
+    let count2 = pub_conn.publish("alerts.cpu", "99%").await.unwrap();
+    assert_eq!(count2, 1);
+
+    let m1 = sub.next_message().await.unwrap().unwrap();
+    assert_eq!(m1.channel, "news");
+    assert_eq!(m1.pattern, None);
+    assert_eq!(m1.payload_str(), Some("breaking"));
+
+    let m2 = sub.next_message().await.unwrap().unwrap();
+    assert_eq!(m2.channel, "alerts.cpu");
+    assert_eq!(m2.pattern.as_deref(), Some("alerts.*"));
+    assert_eq!(m2.payload_as::<String>().unwrap(), "99%");
+}
+
+#[test]
+async fn redis_cluster_routing_moved_ask_tryagain_and_pipelines() {
+    let store_a = Arc::new(StdMutex::new(MockStore::new()));
+    let store_b = Arc::new(StdMutex::new(MockStore::new()));
+
+    let (hp_a, port_a) = start_mock_server(store_a.clone()).await;
+    let (hp_b, port_b) = start_mock_server(store_b.clone()).await;
+
+    // Shard A owns [0..=8191], Shard B owns [8192..=16383].
+    let topology = vec![(0u16, 8191u16, hp_a), (8192u16, 16383u16, hp_b.clone())];
+    store_a.lock().unwrap().slot_ranges = topology.clone();
+    store_b.lock().unwrap().slot_ranges = topology;
+
+    // Pick two keys guaranteed to land on Shard A and Shard B respectively.
+    let mut key_a = String::new();
+    let mut key_b = String::new();
+    for i in 0..1000u32 {
+        let k = format!("k{}", i);
+        let s = key_slot(k.as_bytes());
+        if key_a.is_empty() && s <= 8191 {
+            key_a = k;
+        } else if key_b.is_empty() && s >= 8192 {
+            key_b = k;
+        }
+        if !key_a.is_empty() && !key_b.is_empty() {
+            break;
+        }
+    }
+    assert!(!key_a.is_empty() && !key_b.is_empty());
+
+    let seed_a = format!("redis://127.0.0.1:{}/", port_a);
+    let seed_b = format!("redis://127.0.0.1:{}/", port_b);
+    let cluster = ClusterClient::with_config(
+        &[seed_a.as_str(), seed_b.as_str()],
+        ClusterConfig {
+            max_retries: 8,
+            retry_delay: Duration::from_millis(5),
+            read_from_replicas: false,
+        },
+    )
+    .unwrap();
+    let mut conn = cluster.get_connection().await.unwrap();
+    assert_eq!(conn.slots().await.len(), 2);
+
+    // 1. Direct routing to Shard A and Shard B
+    conn.set(key_a.as_str(), "on_a").await.unwrap();
+    conn.set(key_b.as_str(), "on_b").await.unwrap();
+    assert!(store_a.lock().unwrap().strings.contains_key(&key_a));
+    assert!(store_b.lock().unwrap().strings.contains_key(&key_b));
+    assert_eq!(conn.get::<_, String>(key_a.as_str()).await.unwrap(), "on_a");
+    assert_eq!(conn.get::<_, String>(key_b.as_str()).await.unwrap(), "on_b");
+
+    // 2. MOVED redirect: move key_a's slot permanently from A -> B
+    let slot_a = key_slot(key_a.as_bytes());
+    store_a
+        .lock()
+        .unwrap()
+        .moved_overrides
+        .insert(slot_a, hp_b.clone());
+    store_b
+        .lock()
+        .unwrap()
+        .strings
+        .insert(key_a.clone(), "moved_to_b".to_string());
+    assert_eq!(conn.get::<_, String>(key_a.as_str()).await.unwrap(), "moved_to_b");
+    store_a.lock().unwrap().moved_overrides.remove(&slot_a);
+
+    // 3. ASK redirect: migrating key on Shard A redirects temporarily with ASKING to Shard B
+    let mut ask_key = String::new();
+    for i in 1000..2000u32 {
+        let k = format!("ask{}", i);
+        if key_slot(k.as_bytes()) <= 8191 && key_slot(k.as_bytes()) != slot_a {
+            ask_key = k;
+            break;
+        }
+    }
+    let ask_slot = key_slot(ask_key.as_bytes());
+    store_a
+        .lock()
+        .unwrap()
+        .ask_overrides
+        .insert(ask_slot, hp_b.clone());
+    store_b
+        .lock()
+        .unwrap()
+        .strings
+        .insert(ask_key.clone(), "asked_on_b".to_string());
+    assert_eq!(conn.get::<_, String>(ask_key.as_str()).await.unwrap(), "asked_on_b");
+    assert!(store_b.lock().unwrap().seen_asking);
+
+    // 4. TRYAGAIN retry recovers transparently
+    store_b.lock().unwrap().tryagain_once.insert(key_b.clone());
+    assert_eq!(conn.get::<_, String>(key_b.as_str()).await.unwrap(), "on_b");
+
+    // 5. Same-slot hash-tag atomic pipeline + multi-slot pipeline
+    let tag_res = pipe()
+        .atomic()
+        .set("{acct:1}:bal", "100")
+        .incr("{acct:1}:bal", 50)
+        .get("{acct:1}:bal")
+        .query_atomic(&mut conn)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tag_res[2].as_str(), Some("150"));
+
+    let multi_res = pipe()
+        .get(key_a.as_str())
+        .get(key_b.as_str())
+        .query(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(multi_res.len(), 2);
+}
+
+#[test]
+fn config_url_parsing_and_error_kinds() {
+    let info = ConnectionInfo::parse(
+        "rediss://alice:p%40ss@redis.example.com:6380/3?protocol=3&timeout_ms=2500&connect_timeout_ms=1000&client_name=worker-1",
+    )
+    .unwrap();
+    assert!(info.tls);
+    assert_eq!(info.host, "redis.example.com");
+    assert_eq!(info.port, 6380);
+    assert_eq!(info.username.as_deref(), Some("alice"));
+    assert_eq!(info.password.as_deref(), Some("p@ss"));
+    assert_eq!(info.db, 3);
+    assert_eq!(info.protocol, Protocol::Resp3);
+    assert_eq!(info.client_name.as_deref(), Some("worker-1"));
+    assert_eq!(info.response_timeout, Some(Duration::from_millis(2500)));
+    assert_eq!(info.connect_timeout, Some(Duration::from_millis(1000)));
+
+    let err = RedisError::from_server_message("MOVED 3999 127.0.0.1:7001".to_string());
+    assert!(err.is_cluster_retryable());
+    assert_eq!(
+        err.server_kind(),
+        Some(&ServerErrorKind::Moved {
+            slot: 3999,
+            addr: "127.0.0.1:7001".to_string()
+        })
+    );
+
+    let err2 = RedisError::from_server_message("NOSCRIPT No matching script".to_string());
+    assert!(err2.is_noscript());
+
+    let c = cmd("EVALSHA")
+        .arg("deadbeef")
+        .arg(1)
+        .arg("mykey")
+        .arg("arg1");
+    assert_eq!(c.routing_key(), Some(b"mykey"));
+}
+
+#[cfg(feature = "json")]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Profile {
+    id: u32,
+    name: String,
+}
+
+#[cfg(feature = "json")]
+#[test]
+async fn json_wrapper_roundtrip() {
+    use redis::Json;
+
+    let store = Arc::new(StdMutex::new(MockStore::new()));
+    let (_hp, port) = start_mock_server(store).await;
+    let client = Client::open(format!("redis://127.0.0.1:{}/", port).as_str()).unwrap();
+    let mut conn = client.get_connection().await.unwrap();
+
+    let p = Profile {
+        id: 7,
+        name: "Fero".to_string(),
+    };
+    conn.set("profile:7", Json(p.clone())).await.unwrap();
+    let got: Json<Profile> = conn.get("profile:7").await.unwrap();
+    assert_eq!(got.0, p);
+}

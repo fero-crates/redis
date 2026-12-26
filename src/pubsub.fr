@@ -1,0 +1,164 @@
+//! Async Redis Pub/Sub subscriber handle and typed message representation.
+
+use std::io::{
+    AsyncWriteExt,
+    aio::{ReadHalf, WriteHalf},
+};
+
+use crate::{
+    cmd::{Cmd, cmd},
+    connection::Stream,
+    error::{RedisError, RedisResult},
+    resp::{RespReader, Value},
+    types::{FromRedisValue, ToRedisArgs},
+};
+
+/// A message delivered on a subscribed Redis Pub/Sub channel or pattern.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PubSubMessage {
+    /// Channel name the message was published to.
+    pub channel: String,
+    /// Matched glob pattern if delivered via `PSUBSCRIBE`, otherwise `None`.
+    pub pattern: Option<String>,
+    /// Raw payload [`Value`] (typically [`Value::BulkString`]).
+    pub payload: Value,
+}
+
+impl PubSubMessage {
+    /// Decodes the message payload into `T` via [`FromRedisValue`].
+    pub fn payload_as<T: FromRedisValue>(&self) -> RedisResult<T> {
+        T::from_redis_value(self.payload.clone())
+    }
+
+    /// Returns the payload as a UTF-8 string slice, if applicable.
+    pub fn payload_str(&self) -> Option<&str> {
+        self.payload.as_str()
+    }
+}
+
+/// Dedicated async Redis Pub/Sub subscriber connection.
+///
+/// Created via [`crate::Client::get_pubsub`] or [`crate::Connection::into_pubsub`].
+pub struct PubSub {
+    reader: RespReader<ReadHalf<Stream>>,
+    writer: WriteHalf<Stream>,
+    write_buf: Vec<u8>,
+}
+
+impl PubSub {
+    pub(crate) fn from_parts(
+        reader: RespReader<ReadHalf<Stream>>,
+        writer: WriteHalf<Stream>,
+    ) -> PubSub {
+        PubSub {
+            reader,
+            writer,
+            write_buf: Vec::with_capacity(256),
+        }
+    }
+
+    async fn send_raw(&mut self, command: &Cmd) -> RedisResult<()> {
+        self.write_buf.clear();
+        command.encode_into(&mut self.write_buf);
+        self.writer.write_all(self.write_buf.as_slice()).await?;
+        self.writer.flush().await?;
+        Ok(())
+    }
+
+    /// Subscribes to one channel (`SUBSCRIBE <channel>`).
+    pub async fn subscribe<C: ToRedisArgs>(&mut self, channel: C) -> RedisResult<()> {
+        self.send_raw(&cmd("SUBSCRIBE").arg(channel)).await
+    }
+
+    /// Subscribes to multiple channels (`SUBSCRIBE <c1> <c2> ...`).
+    pub async fn subscribe_many<C: ToRedisArgs>(&mut self, channels: &[C]) -> RedisResult<()> {
+        if channels.is_empty() {
+            return Ok(());
+        }
+        self.send_raw(&cmd("SUBSCRIBE").arg_slice(channels)).await
+    }
+
+    /// Subscribes to channels matching a glob `pattern` (`PSUBSCRIBE <pattern>`).
+    pub async fn psubscribe<P: ToRedisArgs>(&mut self, pattern: P) -> RedisResult<()> {
+        self.send_raw(&cmd("PSUBSCRIBE").arg(pattern)).await
+    }
+
+    /// Unsubscribes from `channel` (`UNSUBSCRIBE <channel>`).
+    pub async fn unsubscribe<C: ToRedisArgs>(&mut self, channel: C) -> RedisResult<()> {
+        self.send_raw(&cmd("UNSUBSCRIBE").arg(channel)).await
+    }
+
+    /// Unsubscribes from `pattern` (`PUNSUBSCRIBE <pattern>`).
+    pub async fn punsubscribe<P: ToRedisArgs>(&mut self, pattern: P) -> RedisResult<()> {
+        self.send_raw(&cmd("PUNSUBSCRIBE").arg(pattern)).await
+    }
+
+    /// Awaits the next published [`PubSubMessage`], transparently consuming subscription
+    /// acknowledgement (`subscribe`/`unsubscribe`/`psubscribe`/`punsubscribe`) and `pong` frames.
+    ///
+    /// Returns `Ok(None)` when the server cleanly closes the connection.
+    pub async fn next_message(&mut self) -> RedisResult<Option<PubSubMessage>> {
+        loop {
+            let Some(frame) = self.reader.read_value().await? else {
+                return Ok(None);
+            };
+            match frame {
+                Value::ServerError(msg) => return Err(RedisError::from_server_message(msg)),
+                Value::Push { kind, data } => {
+                    if let Some(msg) = decode_pubsub_parts(kind.as_str(), data)? {
+                        return Ok(Some(msg));
+                    }
+                }
+                Value::Array(items) => {
+                    if items.is_empty() {
+                        continue;
+                    }
+                    let mut it = items.into_iter();
+                    let kind = String::from_redis_value(it.next().unwrap())?;
+                    let rest: Vec<Value> = it.collect();
+                    if let Some(msg) = decode_pubsub_parts(kind.as_str(), rest)? {
+                        return Ok(Some(msg));
+                    }
+                }
+                _ => continue,
+            }
+        }
+    }
+}
+
+fn decode_pubsub_parts(kind: &str, mut data: Vec<Value>) -> RedisResult<Option<PubSubMessage>> {
+    match kind {
+        "message" => {
+            if data.len() < 2 {
+                return Err(RedisError::Protocol(
+                    "malformed Pub/Sub message frame".to_string(),
+                ));
+            }
+            let payload = data.remove(1);
+            let channel = String::from_redis_value(data.remove(0))?;
+            Ok(Some(PubSubMessage {
+                channel,
+                pattern: None,
+                payload,
+            }))
+        }
+        "pmessage" => {
+            if data.len() < 3 {
+                return Err(RedisError::Protocol(
+                    "malformed Pub/Sub pmessage frame".to_string(),
+                ));
+            }
+            let payload = data.remove(2);
+            let channel = String::from_redis_value(data.remove(1))?;
+            let pattern = String::from_redis_value(data.remove(0))?;
+            Ok(Some(PubSubMessage {
+                channel,
+                pattern: Some(pattern),
+                payload,
+            }))
+        }
+        // Subscription confirmations & keepalive pongs are skipped automatically.
+        "subscribe" | "unsubscribe" | "psubscribe" | "punsubscribe" | "pong" => Ok(None),
+        _ => Ok(None),
+    }
+}

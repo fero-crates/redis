@@ -1,0 +1,24 @@
+[package]
+name = "redis"
+version = "0.1.0"
+description = "Async Redis and Valkey client for Fero with RESP2/RESP3, TLS, pipelining, transactions, Lua scripts, Pub/Sub, multiplexing, connection pooling, and Redis Cluster"
+license = "MIT"
+repository = "https://github.com/fero-crates/redis"
+authors = ["Fero Contributors"]
+categories = ["database", "network-programming", "asynchronous"]
+keywords = ["redis", "valkey", "cluster", "pubsub", "async"]
+
+[dependencies]
+errors = "0.1"
+url = "0.2"
+tls = { version = "0.2", optional = true }
+serde = { version = "0.1.6", optional = true }
+json = { version = "0.1", optional = true }
+
+[features]
+default = ["tls"]
+tls = ["dep:tls"]
+json = ["dep:serde", "dep:json"]
+
+[doc]
+all-features = true

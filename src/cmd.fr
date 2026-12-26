@@ -1,0 +1,505 @@
+//! Generic Redis command builder ([`Cmd`]), [`Pipeline`], Lua [`Script`], and the core
+//! [`RedisConn`] execution trait.
+
+use crate::{
+    error::{RedisError, RedisResult},
+    hash_util::sha1_hex,
+    resp::{Value, encode_command_into},
+    types::{FromRedisValue, ToRedisArgs},
+};
+
+/// Core async execution trait implemented by all Redis connection types
+/// ([`crate::Connection`], [`crate::MultiplexedConnection`], [`crate::PooledConnection`],
+/// and [`crate::cluster::ClusterConnection`]).
+pub trait RedisConn {
+    /// Sends a single [`Cmd`] and awaits its raw [`Value`] reply.
+    async fn send_cmd(&mut self, cmd: &Cmd) -> RedisResult<Value>;
+
+    /// Sends a batch of commands in a single pipeline round trip and returns their raw replies.
+    async fn send_pipeline(&mut self, cmds: &[Cmd]) -> RedisResult<Vec<Value>>;
+}
+
+/// A generic Redis command with binary-safe arguments.
+///
+/// Use [`cmd`] to construct any Redis command, including module commands or newly added server
+/// commands.
+///
+/// # Examples
+///
+/// ```fero
+/// use redis::cmd;
+///
+/// let c = cmd("SET").arg("greeting").arg("hello").arg("EX").arg(60);
+/// assert_eq!(c.command_name(), Some("SET"));
+/// assert_eq!(c.args().len(), 5);
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cmd {
+    args: Vec<Vec<u8>>,
+    explicit_routing_key: Option<Vec<u8>>,
+}
+
+/// Creates a new [`Cmd`] with the given Redis command name (e.g. `"GET"`, `"SET"`, `"HSET"`).
+pub fn cmd(name: &str) -> Cmd {
+    let mut c = Cmd {
+        args: Vec::with_capacity(4),
+        explicit_routing_key: None,
+    };
+    c.args.push(name.as_bytes().to_vec());
+    c
+}
+
+impl Cmd {
+    /// Creates an empty [`Cmd`] with no arguments yet.
+    pub fn new() -> Cmd {
+        Cmd {
+            args: Vec::new(),
+            explicit_routing_key: None,
+        }
+    }
+
+    /// Appends one or more serialized arguments to this command.
+    pub fn arg<T: ToRedisArgs>(mut self, value: T) -> Cmd {
+        value.write_redis_args(&mut self.args);
+        self
+    }
+
+    /// Appends every element of a slice as individual command arguments.
+    pub fn arg_slice<T: ToRedisArgs>(mut self, values: &[T]) -> Cmd {
+        for v in values {
+            v.write_redis_args(&mut self.args);
+        }
+        self
+    }
+
+    /// Explicitly sets the key used for Redis Cluster hash-slot routing.
+    ///
+    /// Most standard commands infer their routing key automatically; use this for custom module
+    /// commands whose key is not in the standard argument position.
+    pub fn with_routing_key<K: ToRedisArgs>(mut self, key: K) -> Cmd {
+        let mut tmp = Vec::new();
+        key.write_redis_args(&mut tmp);
+        if let Some(first) = tmp.into_iter().next() {
+            self.explicit_routing_key = Some(first);
+        }
+        self
+    }
+
+    /// Returns the raw argument byte vectors of this command.
+    pub fn args(&self) -> &[Vec<u8>] {
+        self.args.as_slice()
+    }
+
+    /// Returns the command name (first argument) as UTF-8, if valid.
+    pub fn command_name(&self) -> Option<&str> {
+        self.args
+            .first()
+            .and_then(|b| std::str::from_utf8(b.as_slice()).ok())
+    }
+
+    /// Encodes this command into `out` in RESP multibulk wire format.
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        encode_command_into(self.args.as_slice(), out);
+    }
+
+    /// Infers the cluster hash-slot routing key for this command, if applicable.
+    pub fn routing_key(&self) -> Option<&[u8]> {
+        if let Some(ref explicit) = self.explicit_routing_key {
+            return Some(explicit.as_slice());
+        }
+        let name = self.command_name()?.to_ascii_uppercase();
+        match name.as_str() {
+            // Commands with no single-key slot routing.
+            "PING" | "ECHO" | "AUTH" | "HELLO" | "SELECT" | "QUIT" | "DBSIZE" | "FLUSHDB"
+            | "FLUSHALL" | "INFO" | "CLIENT" | "CLUSTER" | "CONFIG" | "MULTI" | "EXEC"
+            | "DISCARD" | "UNWATCH" | "SCAN" | "KEYS" | "PUBLISH" | "SUBSCRIBE" | "PSUBSCRIBE"
+            | "UNSUBSCRIBE" | "PUNSUBSCRIBE" | "SCRIPT" | "TIME" | "ROLE" | "READONLY"
+            | "READWRITE" | "ASKING" => None,
+            // EVAL / EVALSHA: arg[1]=script/sha, arg[2]=numkeys, arg[3]=first key
+            "EVAL" | "EVALSHA" | "EVAL_RO" | "EVALSHA_RO" => {
+                let numkeys: usize = self
+                    .args
+                    .get(2)
+                    .and_then(|b| std::str::from_utf8(b.as_slice()).ok())
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                if numkeys > 0 {
+                    self.args.get(3).map(|b| b.as_slice())
+                } else {
+                    None
+                }
+            }
+            // XREAD / XREADGROUP: routing key follows the "STREAMS" keyword.
+            "XREAD" | "XREADGROUP" => {
+                for (i, arg) in self.args.iter().enumerate() {
+                    if let Ok(s) = std::str::from_utf8(arg.as_slice())
+                        && s.eq_ignore_ascii_case("STREAMS")
+                    {
+                        return self.args.get(i + 1).map(|b| b.as_slice());
+                    }
+                }
+                None
+            }
+            // XGROUP <subcmd> <key> ...
+            "XGROUP" => self.args.get(2).map(|b| b.as_slice()),
+            // Standard Redis commands: first argument after command name is the key.
+            _ => self.args.get(1).map(|b| b.as_slice()),
+        }
+    }
+
+    /// Executes this command on `conn` and converts the reply into `T`.
+    pub async fn query<C: RedisConn, T: FromRedisValue>(&self, conn: &mut C) -> RedisResult<T> {
+        let val = conn.send_cmd(self).await?;
+        T::from_redis_value(val)
+    }
+
+    /// Executes this command on `conn` and discards the reply (still propagating server errors).
+    pub async fn exec<C: RedisConn>(&self, conn: &mut C) -> RedisResult<()> {
+        let val = conn.send_cmd(self).await?;
+        let _ = val.into_result()?;
+        Ok(())
+    }
+}
+
+impl Default for Cmd {
+    fn default() -> Cmd {
+        Cmd::new()
+    }
+}
+
+/// Batches multiple Redis commands into a single network round trip, optionally wrapped in an
+/// atomic `MULTI` / `EXEC` transaction.
+///
+/// # Examples
+///
+/// ```fero,no_run
+/// use redis::{Client, Value, pipe};
+///
+/// async fn demo(client: &Client) -> redis::RedisResult<()> {
+///     let mut conn = client.get_connection().await?;
+///     let replies: Vec<Value> = pipe()
+///         .atomic()
+///         .set("counter", 10)
+///         .incr("counter", 5)
+///         .get("counter")
+///         .query(&mut conn)
+///         .await?;
+///     println!("{:?}", replies);
+///     Ok(())
+/// }
+/// ```
+#[derive(Clone, Debug, Default)]
+pub struct Pipeline {
+    cmds: Vec<Cmd>,
+    atomic: bool,
+}
+
+/// Creates a new empty [`Pipeline`].
+pub fn pipe() -> Pipeline {
+    Pipeline::new()
+}
+
+impl Pipeline {
+    /// Creates an empty [`Pipeline`].
+    pub fn new() -> Pipeline {
+        Pipeline {
+            cmds: Vec::new(),
+            atomic: false,
+        }
+    }
+
+    /// Marks this pipeline as an atomic `MULTI` ... `EXEC` transaction.
+    pub fn atomic(mut self) -> Pipeline {
+        self.atomic = true;
+        self
+    }
+
+    /// Returns `true` if this pipeline is configured as an atomic `MULTI`/`EXEC` transaction.
+    pub fn is_atomic(&self) -> bool {
+        self.atomic
+    }
+
+    /// Returns the queued commands (excluding implicit `MULTI`/`EXEC`).
+    pub fn commands(&self) -> &[Cmd] {
+        self.cmds.as_slice()
+    }
+
+    /// Returns the number of queued commands.
+    pub fn len(&self) -> usize {
+        self.cmds.len()
+    }
+
+    /// Returns `true` if no commands have been added.
+    pub fn is_empty(&self) -> bool {
+        self.cmds.is_empty()
+    }
+
+    /// Appends a [`Cmd`] to the pipeline.
+    pub fn add_command(mut self, command: Cmd) -> Pipeline {
+        self.cmds.push(command);
+        self
+    }
+
+    /// Appends a `GET <key>` command.
+    pub fn get<K: ToRedisArgs>(self, key: K) -> Pipeline {
+        self.add_command(cmd("GET").arg(key))
+    }
+
+    /// Appends a `SET <key> <value>` command.
+    pub fn set<K: ToRedisArgs, V: ToRedisArgs>(self, key: K, value: V) -> Pipeline {
+        self.add_command(cmd("SET").arg(key).arg(value))
+    }
+
+    /// Appends a `SET <key> <value> EX <seconds>` command.
+    pub fn set_ex<K: ToRedisArgs, V: ToRedisArgs>(
+        self,
+        key: K,
+        value: V,
+        seconds: u64,
+    ) -> Pipeline {
+        self.add_command(cmd("SET").arg(key).arg(value).arg("EX").arg(seconds))
+    }
+
+    /// Appends a `DEL <key>` command.
+    pub fn del<K: ToRedisArgs>(self, key: K) -> Pipeline {
+        self.add_command(cmd("DEL").arg(key))
+    }
+
+    /// Appends an `INCRBY <key> <delta>` command.
+    pub fn incr<K: ToRedisArgs>(self, key: K, delta: i64) -> Pipeline {
+        self.add_command(cmd("INCRBY").arg(key).arg(delta))
+    }
+
+    /// Appends an `EXPIRE <key> <seconds>` command.
+    pub fn expire<K: ToRedisArgs>(self, key: K, seconds: i64) -> Pipeline {
+        self.add_command(cmd("EXPIRE").arg(key).arg(seconds))
+    }
+
+    /// Appends an `HSET <key> <field> <value>` command.
+    pub fn hset<K: ToRedisArgs, F: ToRedisArgs, V: ToRedisArgs>(
+        self,
+        key: K,
+        field: F,
+        value: V,
+    ) -> Pipeline {
+        self.add_command(cmd("HSET").arg(key).arg(field).arg(value))
+    }
+
+    /// Appends an `HGET <key> <field>` command.
+    pub fn hget<K: ToRedisArgs, F: ToRedisArgs>(self, key: K, field: F) -> Pipeline {
+        self.add_command(cmd("HGET").arg(key).arg(field))
+    }
+
+    /// Appends an `LPUSH <key> <value>` command.
+    pub fn lpush<K: ToRedisArgs, V: ToRedisArgs>(self, key: K, value: V) -> Pipeline {
+        self.add_command(cmd("LPUSH").arg(key).arg(value))
+    }
+
+    /// Appends an `RPUSH <key> <value>` command.
+    pub fn rpush<K: ToRedisArgs, V: ToRedisArgs>(self, key: K, value: V) -> Pipeline {
+        self.add_command(cmd("RPUSH").arg(key).arg(value))
+    }
+
+    /// Appends an `SADD <key> <member>` command.
+    pub fn sadd<K: ToRedisArgs, M: ToRedisArgs>(self, key: K, member: M) -> Pipeline {
+        self.add_command(cmd("SADD").arg(key).arg(member))
+    }
+
+    /// Appends a `ZADD <key> <score> <member>` command.
+    pub fn zadd<K: ToRedisArgs, M: ToRedisArgs>(self, key: K, score: f64, member: M) -> Pipeline {
+        self.add_command(cmd("ZADD").arg(key).arg(score).arg(member))
+    }
+
+    /// Executes the pipeline on `conn` and returns all replies as `Vec<Value>`.
+    ///
+    /// For atomic (`MULTI`/`EXEC`) pipelines:
+    /// - Returns `Ok(Vec<Value>)` with the replies of each queued command on success.
+    /// - Returns `Err(RedisError::Server)` if any command fails to queue or `EXEC` errors.
+    /// - If `EXEC` returns `Nil` (aborted due to a modified `WATCH`ed key), returns an empty `Vec`
+    ///   (or call [`Pipeline::query_atomic`] to distinguish `None` abort from an empty
+    ///   transaction).
+    pub async fn query<C: RedisConn>(&self, conn: &mut C) -> RedisResult<Vec<Value>> {
+        if self.cmds.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !self.atomic {
+            return conn.send_pipeline(self.cmds.as_slice()).await;
+        }
+        match self.query_atomic(conn).await? {
+            Some(vals) => Ok(vals),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Executes an atomic `MULTI`/`EXEC` pipeline, returning `Ok(None)` if the transaction was
+    /// aborted by `WATCH` (`EXEC` returned `Nil`), or `Ok(Some(replies))` if committed.
+    pub async fn query_atomic<C: RedisConn>(
+        &self,
+        conn: &mut C,
+    ) -> RedisResult<Option<Vec<Value>>> {
+        if self.cmds.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let mut batch = Vec::with_capacity(self.cmds.len() + 2);
+        batch.push(cmd("MULTI"));
+        for c in &self.cmds {
+            batch.push(c.clone());
+        }
+        batch.push(cmd("EXEC"));
+
+        let mut replies = conn.send_pipeline(batch.as_slice()).await?;
+        let exec_reply = replies.pop().ok_or_else(|| {
+            RedisError::Protocol("missing EXEC reply from atomic pipeline".to_string())
+        })?;
+        // Check MULTI and QUEUED replies for immediate errors.
+        for r in replies {
+            let _ = r.into_result()?;
+        }
+        match exec_reply.into_result()? {
+            Value::Nil => Ok(None),
+            Value::Array(items) => Ok(Some(items)),
+            other => Err(RedisError::Protocol(
+                format!(
+                "expected array or nil from EXEC, got {:?}",
+                other
+            ),
+            )),
+        }
+    }
+
+    /// Executes the pipeline and discards replies, returning the first server error if any.
+    pub async fn exec<C: RedisConn>(&self, conn: &mut C) -> RedisResult<()> {
+        let replies = self.query(conn).await?;
+        for r in replies {
+            let _ = r.into_result()?;
+        }
+        Ok(())
+    }
+}
+
+/// A reusable Redis Lua script with cached SHA-1 digest.
+///
+/// [`ScriptInvocation::invoke`] optimistically executes `EVALSHA`; if the server replies with
+/// `NOSCRIPT`, it automatically falls back to `EVAL` to load and execute the script.
+///
+/// # Examples
+///
+/// ```fero
+/// use redis::Script;
+///
+/// let script = Script::new("return redis.call('GET', KEYS[1])");
+/// assert_eq!(script.hash().len(), 40);
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Script {
+    code: String,
+    hash: String,
+}
+
+impl Script {
+    /// Compiles a [`Script`] from Lua source code, precomputing its SHA-1 digest.
+    pub fn new(code: &str) -> Script {
+        let hash = sha1_hex(code.as_bytes());
+        Script {
+            code: code.to_string(),
+            hash,
+        }
+    }
+
+    /// Returns the 40-character lowercase hexadecimal SHA-1 digest of the script.
+    pub fn hash(&self) -> &str {
+        self.hash.as_str()
+    }
+
+    /// Returns the Lua source code of the script.
+    pub fn code(&self) -> &str {
+        self.code.as_str()
+    }
+
+    /// Starts building an invocation with `key` as the first `KEYS[1]` argument.
+    pub fn key<K: ToRedisArgs>(&self, key: K) -> ScriptInvocation<'_> {
+        self.prepare_invoke().key(key)
+    }
+
+    /// Starts building an invocation with `arg` as the first `ARGV[1]` argument.
+    pub fn arg<A: ToRedisArgs>(&self, arg: A) -> ScriptInvocation<'_> {
+        self.prepare_invoke().arg(arg)
+    }
+
+    /// Starts building a [`ScriptInvocation`] with no keys or arguments yet.
+    pub fn prepare_invoke(&self) -> ScriptInvocation<'_> {
+        ScriptInvocation {
+            script: self,
+            keys: Vec::new(),
+            args: Vec::new(),
+        }
+    }
+}
+
+/// Prepared invocation of a [`Script`] with bound `KEYS` and `ARGV` arguments.
+pub struct ScriptInvocation<'a> {
+    script: &'a Script,
+    keys: Vec<Vec<u8>>,
+    args: Vec<Vec<u8>>,
+}
+
+impl<'a> ScriptInvocation<'a> {
+    /// Appends a key to `KEYS`.
+    pub fn key<K: ToRedisArgs>(mut self, key: K) -> ScriptInvocation<'a> {
+        key.write_redis_args(&mut self.keys);
+        self
+    }
+
+    /// Appends an argument to `ARGV`.
+    pub fn arg<A: ToRedisArgs>(mut self, arg: A) -> ScriptInvocation<'a> {
+        arg.write_redis_args(&mut self.args);
+        self
+    }
+
+    fn build_evalsha(&self) -> Cmd {
+        let mut c = cmd("EVALSHA")
+            .arg(self.script.hash.as_str())
+            .arg(self.keys.len());
+        for k in &self.keys {
+            c = c.arg(k.as_slice());
+        }
+        for a in &self.args {
+            c = c.arg(a.as_slice());
+        }
+        c
+    }
+
+    fn build_eval(&self) -> Cmd {
+        let mut c = cmd("EVAL")
+            .arg(self.script.code.as_str())
+            .arg(self.keys.len());
+        for k in &self.keys {
+            c = c.arg(k.as_slice());
+        }
+        for a in &self.args {
+            c = c.arg(a.as_slice());
+        }
+        c
+    }
+
+    /// Executes the script on `conn` via `EVALSHA`, transparently falling back to `EVAL` if the
+    /// script is not yet cached on the server (`NOSCRIPT`).
+    pub async fn invoke<C: RedisConn, T: FromRedisValue>(&self, conn: &mut C) -> RedisResult<T> {
+        let evalsha = self.build_evalsha();
+        match conn.send_cmd(&evalsha).await {
+            Ok(val) => match val.into_result() {
+                Ok(ok_val) => T::from_redis_value(ok_val),
+                Err(e) if e.is_noscript() => {
+                    let eval = self.build_eval();
+                    eval.query(conn).await
+                }
+                Err(e) => Err(e),
+            },
+            Err(e) if e.is_noscript() => {
+                let eval = self.build_eval();
+                eval.query(conn).await
+            }
+            Err(e) => Err(e),
+        }
+    }
+}

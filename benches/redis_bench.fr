@@ -1,0 +1,42 @@
+use std::bench::{Bencher, black_box};
+
+use redis::{Value, cluster::key_slot, cmd, encode_value_into};
+
+#[bench]
+fn bench_encode_set_command(b: &mut Bencher) {
+    let command = cmd("SET")
+        .arg("session:user:42")
+        .arg("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9")
+        .arg("EX")
+        .arg(3600);
+    let mut buf = Vec::with_capacity(128);
+    b.iter(|| {
+        buf.clear();
+        command.encode_into(&mut buf);
+        black_box(buf.len())
+    });
+}
+
+#[bench]
+fn bench_encode_resp_array(b: &mut Bencher) {
+    let val = Value::Array(
+        vec![
+        Value::SimpleString("OK".to_string()),
+        Value::Int(42),
+        Value::BulkString(b"hello world".to_vec()),
+        Value::Nil,
+    ],
+    );
+    let mut buf = Vec::with_capacity(128);
+    b.iter(|| {
+        buf.clear();
+        encode_value_into(&val, &mut buf);
+        black_box(buf.len())
+    });
+}
+
+#[bench]
+fn bench_cluster_key_slot(b: &mut Bencher) {
+    let key = b"{tenant:acme}:orders:2026:12345";
+    b.iter(|| black_box(key_slot(black_box(key))));
+}

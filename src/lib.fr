@@ -1,0 +1,92 @@
+//! Async Redis and Valkey client for Fero with RESP2/RESP3, TLS, pipelining, atomic
+//! transactions, Lua scripting, Pub/Sub, connection multiplexing, built-in connection pooling,
+//! and Redis Cluster support.
+//!
+//! # Quick Start
+//!
+//! ```fero,no_run
+//! use redis::prelude::*;
+//!
+//! async fn main() -> RedisResult<()> {
+//!     let client = Client::open("redis://127.0.0.1:6379/")?;
+//!     let mut conn = client.get_connection().await?;
+//!
+//!     conn.set_ex("greeting", "hello fero", 60).await?;
+//!     let value: String = conn.get("greeting").await?;
+//!     println!("{}", value);
+//!
+//!     // Atomic MULTI/EXEC pipeline in a single round trip
+//!     let replies = pipe()
+//!         .atomic()
+//!         .set("counter", 10)
+//!         .incr("counter", 5)
+//!         .get("counter")
+//!         .query(&mut conn)
+//!         .await?;
+//!     println!("{:?}", replies);
+//!     Ok(())
+//! }
+//! ```
+//!
+//! # Redis Cluster
+//!
+//! ```fero,no_run
+//! use redis::{Commands, RedisResult, cluster::ClusterClient};
+//!
+//! async fn main() -> RedisResult<()> {
+//!     let cluster = ClusterClient::open(&["redis://127.0.0.1:7000/", "redis://127.0.0.1:7001/"])?;
+//!     let mut conn = cluster.get_connection().await?;
+//!     conn.set("{user:42}:name", "alice").await?;
+//!     let name: String = conn.get("{user:42}:name").await?;
+//!     println!("{}", name);
+//!     Ok(())
+//! }
+//! ```
+//!
+//! # Features
+//!
+//! - `tls` *(enabled by default)*: Enables `rediss://` TLS connections via the `tls` crate. Disable
+//!   default features (`default-features = false`) for a lean plaintext-only build.
+//! - `json` *(optional)*: Provides the `Json<T>` wrapper implementing [`ToRedisArgs`] and
+//!   [`FromRedisValue`] for any `serde::Serialize` / `serde::DeserializeOwned` type.
+
+#![deny(missing_docs)]
+
+pub mod cluster;
+mod cmd;
+mod commands;
+mod config;
+mod connection;
+mod error;
+mod hash_util;
+mod pubsub;
+mod resp;
+mod types;
+
+#[cfg(feature = "json")]
+pub use crate::types::Json;
+pub use crate::{
+    cmd::{Cmd, Pipeline, RedisConn, Script, ScriptInvocation, cmd, pipe},
+    commands::Commands,
+    config::{ClusterConfig, ConnectionInfo, PoolConfig, Protocol},
+    connection::{Client, Connection, MultiplexedConnection, Pool, PooledConnection},
+    error::{RedisError, RedisResult, ServerErrorKind},
+    pubsub::{PubSub, PubSubMessage},
+    resp::{Value, encode_value_into},
+    types::{
+        ExistenceCheck, FromRedisValue, ScanPage, SetExpiry, SetOptions, StreamEntry, ToRedisArgs,
+    },
+};
+
+/// Curated imports for working with the Redis client.
+pub mod prelude {
+    #[cfg(feature = "json")]
+    pub use crate::Json;
+    pub use crate::{
+        Client, ClusterConfig, Cmd, Commands, Connection, ConnectionInfo, FromRedisValue,
+        MultiplexedConnection, Pipeline, Pool, PoolConfig, PooledConnection, Protocol, PubSub,
+        PubSubMessage, RedisConn, RedisError, RedisResult, Script, SetOptions, ToRedisArgs, Value,
+        cluster::{ClusterClient, ClusterConnection},
+        cmd, pipe,
+    };
+}

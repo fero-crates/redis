@@ -1,0 +1,175 @@
+//! Error types returned by Redis operations.
+
+use std::io;
+
+use errors::Error;
+
+/// Convenience result alias for fallible Redis operations.
+pub type RedisResult<T> = Result<T, RedisError>;
+
+/// Classification of a Redis server error reply (e.g. `ERR`, `WRONGTYPE`, `MOVED`, `ASK`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ServerErrorKind {
+    /// Generic command error (`ERR`).
+    ResponseError,
+    /// Operation against a key holding the wrong kind of value (`WRONGTYPE`).
+    WrongType,
+    /// Authentication required (`NOAUTH`).
+    AuthenticationRequired,
+    /// Invalid credentials (`WRONGPASS`).
+    WrongPass,
+    /// Lua script SHA not found (`NOSCRIPT`).
+    NoScript,
+    /// Cluster slot permanently moved to another node (`MOVED <slot> <addr>`).
+    Moved {
+        /// Target hash slot (`0..16384`).
+        slot: u16,
+        /// Target node `host:port`.
+        addr: String,
+    },
+    /// Cluster slot temporarily migrated (`ASK <slot> <addr>`).
+    Ask {
+        /// Target hash slot (`0..16384`).
+        slot: u16,
+        /// Target node `host:port`.
+        addr: String,
+    },
+    /// Cluster slot is in a transient state; client should retry (`TRYAGAIN`).
+    TryAgain,
+    /// Cluster is currently down (`CLUSTERDOWN`).
+    ClusterDown,
+    /// Keys in request do not hash to the same slot (`CROSSSLOT`).
+    CrossSlot,
+    /// Server is loading the dataset into memory (`LOADING`).
+    BusyLoading,
+    /// Server is a read-only replica (`READONLY`).
+    ReadOnly,
+    /// Server is busy executing a script (`BUSY`).
+    Busy,
+    /// Transaction aborted (`EXECABORT`).
+    ExecAbort,
+    /// Unrecognized error prefix from the server.
+    Other(String),
+}
+
+impl ServerErrorKind {
+    /// Parses a raw Redis error message (`<CODE> <detail>`) into a [`ServerErrorKind`].
+    pub fn parse(raw: &str) -> ServerErrorKind {
+        let mut parts = raw.splitn(2, ' ');
+        let code = parts.next().unwrap_or("");
+        let rest = parts.next().unwrap_or("").trim();
+        match code {
+            "ERR" => ServerErrorKind::ResponseError,
+            "WRONGTYPE" => ServerErrorKind::WrongType,
+            "NOAUTH" => ServerErrorKind::AuthenticationRequired,
+            "WRONGPASS" => ServerErrorKind::WrongPass,
+            "NOSCRIPT" => ServerErrorKind::NoScript,
+            "MOVED" => {
+                if let Some((slot, addr)) = parse_redirect(rest) {
+                    ServerErrorKind::Moved { slot, addr }
+                } else {
+                    ServerErrorKind::Other(code.to_string())
+                }
+            }
+            "ASK" => {
+                if let Some((slot, addr)) = parse_redirect(rest) {
+                    ServerErrorKind::Ask { slot, addr }
+                } else {
+                    ServerErrorKind::Other(code.to_string())
+                }
+            }
+            "TRYAGAIN" => ServerErrorKind::TryAgain,
+            "CLUSTERDOWN" => ServerErrorKind::ClusterDown,
+            "CROSSSLOT" => ServerErrorKind::CrossSlot,
+            "LOADING" => ServerErrorKind::BusyLoading,
+            "READONLY" => ServerErrorKind::ReadOnly,
+            "BUSY" => ServerErrorKind::Busy,
+            "EXECABORT" => ServerErrorKind::ExecAbort,
+            _ => ServerErrorKind::Other(code.to_string()),
+        }
+    }
+}
+
+fn parse_redirect(rest: &str) -> Option<(u16, String)> {
+    let mut it = rest.split_whitespace();
+    let slot_str = it.next()?;
+    let addr = it.next()?;
+    let slot: u16 = slot_str.parse().ok()?;
+    Some((slot, addr.to_string()))
+}
+
+/// Errors produced by Redis client configuration, networking, RESP decoding, server replies,
+/// type conversion, connection pooling, or cluster routing.
+#[derive(Debug, Error)]
+pub enum RedisError {
+    /// Underlying network or transport I/O error.
+    #[error("redis I/O error: {0}")]
+    Io(
+        #[from]
+        io::Error,
+    ),
+    /// An error reply returned by the Redis server.
+    #[error("redis server error: {message}")]
+    Server {
+        /// Parsed classification of the server error code.
+        kind: ServerErrorKind,
+        /// Full raw error message returned by the server.
+        message: String,
+    },
+    /// Failed to convert a Redis [`crate::Value`] into the requested Fero type.
+    #[error("redis type conversion error: {0}")]
+    Type(String),
+    /// Malformed, truncated, or unsupported RESP2/RESP3 protocol frame.
+    #[error("redis protocol error: {0}")]
+    Protocol(String),
+    /// Invalid connection URL or client configuration.
+    #[error("invalid redis configuration: {0}")]
+    InvalidConfig(String),
+    /// TLS configuration or handshake error (or `rediss://` requested without the `tls` feature).
+    #[error("redis TLS error: {0}")]
+    Tls(String),
+    /// An operation exceeded the configured connect or response timeout.
+    #[error("redis operation timed out: {0}")]
+    Timeout(String),
+    /// The connection, multiplexer, or pool has been closed.
+    #[error("redis connection closed: {0}")]
+    Closed(String),
+    /// Cluster topology or routing error (e.g. too many redirects or no healthy nodes).
+    #[error("redis cluster error: {0}")]
+    Cluster(String),
+}
+
+impl RedisError {
+    /// Constructs a [`RedisError::Server`] from a raw Redis server error string.
+    pub fn from_server_message(message: String) -> RedisError {
+        let kind = ServerErrorKind::parse(message.as_str());
+        RedisError::Server { kind, message }
+    }
+
+    /// Returns the parsed [`ServerErrorKind`] if this error came from a Redis server reply.
+    pub fn server_kind(&self) -> Option<&ServerErrorKind> {
+        match self {
+            RedisError::Server { kind, .. } => Some(kind),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if this is a `NOSCRIPT` server error.
+    pub fn is_noscript(&self) -> bool {
+        matches!(self.server_kind(), Some(ServerErrorKind::NoScript))
+    }
+
+    /// Returns `true` if this error is a cluster redirect (`MOVED` or `ASK`) or transient
+    /// retryable cluster error (`TRYAGAIN` / `CLUSTERDOWN`).
+    pub fn is_cluster_retryable(&self) -> bool {
+        matches!(
+            self.server_kind(),
+            Some(
+                ServerErrorKind::Moved { .. }
+                    | ServerErrorKind::Ask { .. }
+                    | ServerErrorKind::TryAgain
+                    | ServerErrorKind::ClusterDown
+            )
+        )
+    }
+}

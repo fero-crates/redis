@@ -1,0 +1,38 @@
+//! End-to-end example connecting to a local Redis / Valkey server (`redis://127.0.0.1:6379/`),
+//! demonstrating commands, pipelining, atomic transactions, Lua scripting, and connection pooling.
+
+use redis::prelude::*;
+
+async fn main() -> RedisResult<()> {
+    let url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379/".to_string());
+    let client = Client::open(url.as_str())?;
+
+    // 1. Standalone connection + typed commands
+    let mut conn = client.get_connection().await?;
+    println!("PING -> {}", conn.ping().await?);
+
+    conn.set_ex("fero:demo", "hello redis", 60).await?;
+    let val: String = conn.get("fero:demo").await?;
+    println!("GET fero:demo -> {}", val);
+
+    // 2. Atomic MULTI/EXEC pipeline
+    let replies = pipe()
+        .atomic()
+        .set("fero:counter", 10)
+        .incr("fero:counter", 5)
+        .get("fero:counter")
+        .query(&mut conn)
+        .await?;
+    println!("Pipeline replies -> {:?}", replies);
+
+    // 3. Lua script (EVALSHA with automatic EVAL fallback)
+    let script = Script::new("return redis.call('INCRBY', KEYS[1], ARGV[1])");
+    let next: i64 = script.key("fero:counter").arg(7).invoke(&mut conn).await?;
+    println!("Script result -> {}", next);
+
+    // 4. Built-in connection pool
+    let pool = client.pool(PoolConfig::default());
+    let mut pooled = pool.get().await?;
+    println!("Pooled GET -> {}", pooled.get::<_, String>("fero:counter").await?);
+    Ok(())
+}
