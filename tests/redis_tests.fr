@@ -1286,19 +1286,19 @@ fn config_url_parsing_and_error_kinds() {
         .arg(1)
         .arg("mykey")
         .arg("arg1");
-    assert_eq!(c.routing_key(), Some(b"mykey"));
+    assert_eq!(c.routing_key(), Some(&b"mykey"[..]));
 
     assert_eq!(
         cmd("BITOP").arg("AND").arg("dest").arg("k1").routing_key(),
-        Some(b"dest")
+        Some(&b"dest"[..])
     );
     assert_eq!(
         cmd("MEMORY").arg("USAGE").arg("mykey").routing_key(),
-        Some(b"mykey")
+        Some(&b"mykey"[..])
     );
     assert_eq!(
         cmd("OBJECT").arg("ENCODING").arg("mykey").routing_key(),
-        Some(b"mykey")
+        Some(&b"mykey"[..])
     );
     assert_eq!(
         cmd("MIGRATE")
@@ -1306,7 +1306,7 @@ fn config_url_parsing_and_error_kinds() {
             .arg(6379)
             .arg("mkey")
             .routing_key(),
-        Some(b"mkey")
+        Some(&b"mkey"[..])
     );
     assert!(cmd("GET").arg("k").is_readonly());
     assert!(!cmd("SET").arg("k").arg("v").is_readonly());
