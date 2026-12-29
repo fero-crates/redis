@@ -51,6 +51,8 @@ pub fn cmd(name: &str) -> Cmd {
 
 impl Cmd {
     /// Creates an empty [`Cmd`] with no arguments yet.
+    ///
+    /// The first argument is the command's name; sending a command that has none is an error.
     pub fn new() -> Cmd {
         Cmd {
             args: Vec::new(),
@@ -95,6 +97,17 @@ impl Cmd {
         self.args
             .first()
             .and_then(|b| std::str::from_utf8(b.as_slice()).ok())
+    }
+
+    /// An error if this has no arguments: Redis does not answer an empty command, and all replies
+    /// after it would go to the wrong caller.
+    pub(crate) fn check(&self) -> RedisResult<()> {
+        if self.args.is_empty() {
+            return Err(RedisError::Protocol(
+                "a command without a name cannot be sent".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// Encodes this command into `out` in RESP multibulk wire format.
@@ -224,6 +237,11 @@ impl Cmd {
         let _ = val.into_result()?;
         Ok(())
     }
+}
+
+/// An error if one of the commands cannot be sent.
+pub(crate) fn check_not_empty(cmds: &[Cmd]) -> RedisResult<()> {
+    cmds.iter().try_for_each(|c| c.check())
 }
 
 impl Default for Cmd {

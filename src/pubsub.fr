@@ -42,7 +42,9 @@ impl PubSubMessage {
 pub struct PubSub {
     reader: RespReader<ReadHalf<Stream>>,
     writer: WriteHalf<Stream>,
+    // Commands not yet sent (a cancelled call leaves its rest here).
     write_buf: Vec<u8>,
+    write_pos: usize,
 }
 
 impl PubSub {
@@ -54,14 +56,24 @@ impl PubSub {
             reader,
             writer,
             write_buf: Vec::with_capacity(256),
+            write_pos: 0,
         }
     }
 
     async fn send_raw(&mut self, command: &Cmd) -> RedisResult<()> {
-        self.write_buf.clear();
         command.encode_into(&mut self.write_buf);
-        self.writer.write_all(self.write_buf.as_slice()).await?;
+        while self.write_pos < self.write_buf.len() {
+            let n = self.writer.write(&self.write_buf[self.write_pos..]).await?;
+            if n == 0 {
+                return Err(RedisError::Closed(
+                    "the Pub/Sub connection takes no more bytes".to_string(),
+                ));
+            }
+            self.write_pos += n;
+        }
         self.writer.flush().await?;
+        self.write_buf.clear();
+        self.write_pos = 0;
         Ok(())
     }
 
@@ -124,6 +136,9 @@ impl PubSub {
     /// acknowledgement (`subscribe`/`unsubscribe`/`psubscribe`/`punsubscribe`) and `pong` frames.
     ///
     /// Returns `Ok(None)` when the server cleanly closes the connection.
+    ///
+    /// Cancel-safe: if the future is dropped (a timeout, `select`), no message is lost and the
+    /// next call goes on where it stopped.
     pub async fn next_message(&mut self) -> RedisResult<Option<PubSubMessage>> {
         loop {
             let Some(frame) = self.reader.read_value().await? else {

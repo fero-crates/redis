@@ -11,9 +11,9 @@ use std::{
 
 pub use crate::hash_util::{CLUSTER_SLOTS, crc16, hash_tag, key_slot};
 use crate::{
-    cmd::{Cmd, RedisConn, cmd},
+    cmd::{Cmd, RedisConn, check_not_empty, cmd},
     config::{ClusterConfig, ConnectionInfo},
-    connection::{Client, MultiplexedConnection},
+    connection::{Client, MultiplexedConnection, MuxError},
     error::{RedisError, RedisResult, ServerErrorKind},
     resp::Value,
     types::FromRedisValue,
@@ -349,231 +349,130 @@ impl ClusterConnection {
             .ok_or_else(|| RedisError::Cluster("no Redis Cluster nodes available".to_string()))
     }
 
-    /// Executes a command on a specific node address, optionally preceded by `ASKING` in the same
-    /// pipeline (for `ASK` redirects).
-    async fn execute_on_node(
-        &self,
-        addr: &str,
-        readonly: bool,
-        command: &Cmd,
-        asking: bool,
-    ) -> RedisResult<Value> {
-        let mut conn = self.get_or_connect_node(addr, readonly).await?;
-        let res = if asking {
-            let batch = [cmd("ASKING"), command.clone()];
-            let mut replies = conn.send_pipeline(&batch).await?;
-            if replies.len() < 2 {
-                return Err(RedisError::Protocol(
-                    "incomplete reply to ASKING pipeline".to_string(),
-                ));
-            }
-            let reply = replies.pop().unwrap();
-            let asking_reply = replies.pop().unwrap();
-            let _ = asking_reply.into_result()?;
-            Ok(reply)
-        } else {
-            conn.send_cmd(command).await
-        };
-
-        if let Err(ref e) = res
-            && matches!(
-                e,
-                RedisError::Io(_) | RedisError::Closed(_) | RedisError::Timeout(_)
-            )
-        {
-            self.evict_node(addr).await;
-        }
-        res
-    }
-
-    /// Executes a same-shard command batch with full `MOVED` / `ASK` / `TRYAGAIN` retry handling.
-    async fn execute_single_slot_pipeline(
+    /// Executes commands of one hash slot, following `MOVED` / `ASK` and waiting for `TRYAGAIN` /
+    /// `CLUSTERDOWN`.
+    ///
+    /// Only what has not been executed is sent again: the commands answered with one of these
+    /// errors (all of a transaction, which they abort). After a lost connection that is known only
+    /// of commands that were never sent; others are repeated only if all are read-only.
+    async fn execute_batch(
         &self,
         slot: Option<u16>,
         allow_replica: bool,
+        atomic: bool,
         cmds: &[Cmd],
     ) -> RedisResult<Vec<Value>> {
-        let (mut target_addr, mut target_readonly) =
-            self.resolve_target_addr(slot, allow_replica).await?;
-        let mut asking = false;
         let max_retries = self.inner.config.max_retries;
+        let mut replies: Vec<Value> = vec![Value::Nil; cmds.len()];
+        let mut pending: Vec<usize> = (0..cmds.len()).collect();
+        let (mut addr, mut readonly) = self.resolve_target_addr(slot, allow_replica).await?;
+        let mut asking = false;
+        let mut attempt = 0;
 
-        for attempt in 0..=max_retries {
-            let conn_res = self
-                .get_or_connect_node(target_addr.as_str(), target_readonly)
-                .await;
-            let mut conn = match conn_res {
-                Ok(c) => c,
+        loop {
+            let last = attempt >= max_retries;
+            attempt += 1;
+            let sent = match self.get_or_connect_node(addr.as_str(), readonly).await {
+                Ok(conn) => {
+                    let (batch, count) = batch_of(cmds, pending.as_slice(), asking, atomic);
+                    let res = conn.dispatch(batch, count).await;
+                    // (Without the answers to ASKING.)
+                    let per = if asking && !atomic { 2 } else { 1 };
+                    let skip = usize::from(asking);
+                    res.map(|v| -> Vec<Value> { v.into_iter().skip(skip).step_by(per).collect() })
+                }
+                Err(error) => Err(MuxError {
+                    error,
+                    not_sent: true,
+                }),
+            };
+            let answers = match sent {
+                Ok(v) => v,
                 Err(e) => {
-                    if attempt == max_retries {
-                        return Err(e);
+                    self.evict_node(addr.as_str()).await;
+                    let repeat = e.not_sent
+                        || (!matches!(e.error, RedisError::Timeout(_))
+                            && pending.iter().all(|&i| cmds[i].is_readonly()));
+                    if last || !repeat {
+                        return Err(e.error);
                     }
                     let _ = self.refresh_slots().await;
-                    let (next_addr, next_ro) = self.resolve_target_addr(slot, false).await?;
-                    target_addr = next_addr;
-                    target_readonly = next_ro;
+                    (addr, readonly) = self.resolve_target_addr(slot, false).await?;
                     asking = false;
                     sleep(self.inner.config.retry_delay).await;
                     continue;
                 }
             };
 
-            let send_res = if asking {
-                let mut batch = Vec::with_capacity(cmds.len() + 1);
-                batch.push(cmd("ASKING"));
-                for c in cmds {
-                    batch.push(c.clone());
+            let executed = atomic && matches!(answers.last(), Some(Value::Array(_) | Value::Nil));
+            let mut redirect: Option<ServerErrorKind> = None;
+            let mut again = Vec::new();
+            for (i, reply) in pending.iter().zip(answers) {
+                if !executed
+                    && let Some(kind) = redirect_of(&reply)
+                {
+                    again.push(*i);
+                    redirect = redirect.or(Some(kind));
                 }
-                match conn.send_pipeline(batch.as_slice()).await {
-                    Ok(mut replies) => {
-                        if replies.is_empty() {
-                            Err(RedisError::Protocol(
-                                "missing ASKING reply in cluster pipeline".to_string(),
-                            ))
-                        } else {
-                            let _ = replies.remove(0).into_result()?;
-                            Ok(replies)
-                        }
-                    }
-                    Err(e) => Err(e),
-                }
-            } else {
-                conn.send_pipeline(cmds).await
+                replies[*i] = reply;
+            }
+            let Some(redirect) = redirect.filter(|_| !last) else {
+                return Ok(replies);
             };
-
-            match send_res {
-                Ok(replies) => {
-                    // Inspect if any reply in the batch is a cluster redirect / retryable error.
-                    if let Some(redirect) = find_redirect_in_replies(replies.as_slice()) {
-                        if attempt == max_retries {
-                            return Ok(replies);
-                        }
-                        match redirect {
-                            ServerErrorKind::Moved { slot: s, addr } => {
-                                {
-                                    let mut st = self.inner.state.lock().await;
-                                    st.update_single_slot(s, addr.clone());
-                                }
-                                target_addr = addr;
-                                target_readonly = false;
-                                asking = false;
-                                continue;
-                            }
-                            ServerErrorKind::Ask { addr, .. } => {
-                                target_addr = addr;
-                                target_readonly = false;
-                                asking = true;
-                                continue;
-                            }
-                            ServerErrorKind::TryAgain | ServerErrorKind::ClusterDown => {
-                                asking = false;
-                                sleep(self.inner.config.retry_delay).await;
-                                let _ = self.refresh_slots().await;
-                                let (next_addr, next_ro) =
-                                    self.resolve_target_addr(slot, false).await?;
-                                target_addr = next_addr;
-                                target_readonly = next_ro;
-                                continue;
-                            }
-                            _ => return Ok(replies),
-                        }
-                    }
-                    return Ok(replies);
+            if !atomic {
+                pending = again;
+            }
+            match redirect {
+                ServerErrorKind::Moved { slot: s, addr: a } => {
+                    let mut st = self.inner.state.lock().await;
+                    st.update_single_slot(s, a.clone());
+                    (addr, readonly, asking) = (a, false, false);
                 }
-                Err(e) => {
-                    self.evict_node(target_addr.as_str()).await;
-                    if attempt == max_retries {
-                        return Err(e);
-                    }
-                    let _ = self.refresh_slots().await;
-                    let (next_addr, next_ro) = self.resolve_target_addr(slot, false).await?;
-                    target_addr = next_addr;
-                    target_readonly = next_ro;
-                    asking = false;
+                ServerErrorKind::Ask { addr: a, .. } => {
+                    (addr, readonly, asking) = (a, false, true);
+                }
+                _ => {
                     sleep(self.inner.config.retry_delay).await;
+                    let _ = self.refresh_slots().await;
+                    (addr, readonly) = self.resolve_target_addr(slot, false).await?;
+                    asking = false;
                 }
             }
         }
-
-        Err(RedisError::Cluster(
-            "exceeded maximum Redis Cluster redirect/retry attempts".to_string(),
-        ))
     }
+}
+
+// The bytes to send for the commands that are pending, and how many replies
+// they get. ASKING holds for the next command, or for a whole transaction.
+fn batch_of(cmds: &[Cmd], pending: &[usize], asking: bool, atomic: bool) -> (Vec<u8>, usize) {
+    let mut batch = Vec::with_capacity(pending.len() * 64);
+    let mut count = pending.len();
+    for (n, i) in pending.iter().enumerate() {
+        if asking && (n == 0 || !atomic) {
+            cmd("ASKING").encode_into(&mut batch);
+            count += 1;
+        }
+        cmds[*i].encode_into(&mut batch);
+    }
+    (batch, count)
 }
 
 impl RedisConn for ClusterConnection {
     async fn send_cmd(&mut self, command: &Cmd) -> RedisResult<Value> {
+        command.check()?;
         let slot = command.routing_key().map(key_slot);
         let allow_replica = self.inner.config.read_from_replicas && command.is_readonly();
-        let (mut target_addr, mut target_readonly) =
-            self.resolve_target_addr(slot, allow_replica).await?;
-        let mut asking = false;
-        let max_retries = self.inner.config.max_retries;
-
-        for attempt in 0..=max_retries {
-            match self
-                .execute_on_node(target_addr.as_str(), target_readonly, command, asking)
-                .await
-            {
-                Ok(Value::ServerError(msg)) => {
-                    let kind = ServerErrorKind::parse(msg.as_str());
-                    if attempt == max_retries {
-                        return Ok(Value::ServerError(msg));
-                    }
-                    match kind {
-                        ServerErrorKind::Moved { slot: s, addr } => {
-                            {
-                                let mut st = self.inner.state.lock().await;
-                                st.update_single_slot(s, addr.clone());
-                            }
-                            target_addr = addr;
-                            target_readonly = false;
-                            asking = false;
-                            continue;
-                        }
-                        ServerErrorKind::Ask { addr, .. } => {
-                            target_addr = addr;
-                            target_readonly = false;
-                            asking = true;
-                            continue;
-                        }
-                        ServerErrorKind::TryAgain | ServerErrorKind::ClusterDown => {
-                            asking = false;
-                            sleep(self.inner.config.retry_delay).await;
-                            let _ = self.refresh_slots().await;
-                            let (next_addr, next_ro) =
-                                self.resolve_target_addr(slot, false).await?;
-                            target_addr = next_addr;
-                            target_readonly = next_ro;
-                            continue;
-                        }
-                        _ => return Ok(Value::ServerError(msg)),
-                    }
-                }
-                Ok(val) => return Ok(val),
-                Err(e) => {
-                    if attempt == max_retries {
-                        return Err(e);
-                    }
-                    let _ = self.refresh_slots().await;
-                    let (next_addr, next_ro) = self.resolve_target_addr(slot, false).await?;
-                    target_addr = next_addr;
-                    target_readonly = next_ro;
-                    asking = false;
-                    sleep(self.inner.config.retry_delay).await;
-                }
-            }
-        }
-
-        Err(RedisError::Cluster(
-            "exceeded maximum Redis Cluster redirect/retry attempts".to_string(),
-        ))
+        let mut replies = self
+            .execute_batch(slot, allow_replica, false, &[command.clone()])
+            .await?;
+        Ok(replies.pop().unwrap_or(Value::Nil))
     }
 
     async fn send_pipeline(&mut self, cmds: &[Cmd]) -> RedisResult<Vec<Value>> {
         if cmds.is_empty() {
             return Ok(Vec::new());
         }
+        check_not_empty(cmds)?;
 
         let is_atomic = is_atomic_pipeline(cmds);
 
@@ -607,12 +506,12 @@ impl RedisConn for ClusterConnection {
                 && self.inner.config.read_from_replicas
                 && cmds.iter().all(|c| c.is_readonly());
             return self
-                .execute_single_slot_pipeline(common_slot, allow_replica, cmds)
+                .execute_batch(common_slot, allow_replica, is_atomic, cmds)
                 .await;
         }
 
         // Multi-slot non-atomic pipeline: group commands by currently resolved shard and dispatch
-        // shard batches concurrently, falling back to per-command retry on any redirect or error.
+        // shard batches concurrently, then those that were redirected or not sent one by one.
         let mut groups: Vec<(String, bool, Vec<(usize, Cmd)>)> = Vec::new();
         for (idx, c) in cmds.iter().enumerate() {
             let slot = c.routing_key().map(key_slot);
@@ -629,38 +528,37 @@ impl RedisConn for ClusterConnection {
         for (addr, ro, items) in groups {
             let mut cluster_conn = self.clone();
             handles.push(spawn(async move {
-                let batch_cmds: Vec<Cmd> = items.iter().map(|(_, c)| c.clone()).collect();
+                let mut batch = Vec::with_capacity(items.len() * 64);
+                for (_, c) in &items {
+                    c.encode_into(&mut batch);
+                }
                 let batch_res = match cluster_conn.get_or_connect_node(addr.as_str(), ro).await {
-                    Ok(mut node_conn) => node_conn.send_pipeline(batch_cmds.as_slice()).await,
-                    Err(e) => Err(e),
+                    Ok(node_conn) => node_conn.dispatch(batch, items.len()).await,
+                    Err(error) => Err(MuxError {
+                        error,
+                        not_sent: true,
+                    }),
                 };
 
                 let mut resolved: Vec<(usize, Value)> = Vec::with_capacity(items.len());
                 match batch_res {
-                    Ok(replies) if replies.len() == items.len() => {
+                    Ok(replies) => {
                         for ((orig_idx, orig_cmd), reply) in items.into_iter().zip(replies) {
-                            let needs_retry = match &reply {
-                                Value::ServerError(msg) => {
-                                    matches!(
-                                    ServerErrorKind::parse(msg.as_str()),
-                                    ServerErrorKind::Moved { .. }
-                                        | ServerErrorKind::Ask { .. }
-                                        | ServerErrorKind::TryAgain
-                                        | ServerErrorKind::ClusterDown
-                                )
-                                }
-                                _ => false,
+                            let reply = match redirect_of(&reply) {
+                                Some(_) => cluster_conn.send_cmd(&orig_cmd).await?,
+                                None => reply,
                             };
-                            if needs_retry {
-                                let retried = cluster_conn.send_cmd(&orig_cmd).await?;
-                                resolved.push((orig_idx, retried));
-                            } else {
-                                resolved.push((orig_idx, reply));
-                            }
+                            resolved.push((orig_idx, reply));
                         }
                     }
-                    _ => {
+                    Err(e) => {
                         cluster_conn.evict_node(addr.as_str()).await;
+                        let repeat = e.not_sent
+                            || (!matches!(e.error, RedisError::Timeout(_))
+                                && items.iter().all(|(_, c)| c.is_readonly()));
+                        if !repeat {
+                            return Err(e.error);
+                        }
                         for (orig_idx, orig_cmd) in items {
                             let retried = cluster_conn.send_cmd(&orig_cmd).await?;
                             resolved.push((orig_idx, retried));
@@ -699,22 +597,20 @@ fn is_atomic_pipeline(cmds: &[Cmd]) -> bool {
     first && last
 }
 
-fn find_redirect_in_replies(replies: &[Value]) -> Option<ServerErrorKind> {
-    for r in replies {
-        if let Value::ServerError(msg) = r {
-            let kind = ServerErrorKind::parse(msg.as_str());
-            if matches!(
-                kind,
-                ServerErrorKind::Moved { .. }
-                    | ServerErrorKind::Ask { .. }
-                    | ServerErrorKind::TryAgain
-                    | ServerErrorKind::ClusterDown
-            ) {
-                return Some(kind);
-            }
-        }
+// The redirect or "try again" a reply is, if it is one: its command was not
+// executed.
+fn redirect_of(reply: &Value) -> Option<ServerErrorKind> {
+    let Value::ServerError(msg) = reply else {
+        return None;
+    };
+    let kind = ServerErrorKind::parse(msg.as_str());
+    match kind {
+        ServerErrorKind::Moved { .. }
+        | ServerErrorKind::Ask { .. }
+        | ServerErrorKind::TryAgain
+        | ServerErrorKind::ClusterDown => Some(kind),
+        _ => None,
     }
-    None
 }
 
 fn parse_cluster_slots(raw: Value, fallback_host: &str) -> RedisResult<Vec<SlotRange>> {

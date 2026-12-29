@@ -20,7 +20,7 @@ use std::{
 };
 
 use crate::{
-    cmd::{Cmd, RedisConn, cmd},
+    cmd::{Cmd, RedisConn, check_not_empty, cmd},
     config::{ConnectionInfo, PoolConfig, Protocol},
     error::{RedisError, RedisResult},
     pubsub::PubSub,
@@ -203,13 +203,17 @@ const DEFAULT_WRITE_BUF_CAP: usize = 8192;
 
 impl Connection {
     pub(crate) async fn connect(info: &ConnectionInfo) -> RedisResult<Connection> {
-        let addr = info.addr_string();
-        let tcp = match info.connect_timeout {
-            Some(dur) => timeout(dur, TcpStream::connect(addr.as_str()))
-                .await
-                .map_err(|_| RedisError::Timeout(format!("timed out connecting to {}", addr)))??,
-            None => TcpStream::connect(addr.as_str()).await?,
-        };
+        match info.connect_timeout {
+            Some(dur) => timeout(dur, Connection::open(info)).await.map_err(|_| {
+                RedisError::Timeout(format!("timed out connecting to {}", info.addr_string()))
+            })?,
+            None => Connection::open(info).await,
+        }
+    }
+
+    // Connects and logs in.
+    async fn open(info: &ConnectionInfo) -> RedisResult<Connection> {
+        let tcp = TcpStream::connect(info.addr_string().as_str()).await?;
         let _ = tcp.set_nodelay(true);
 
         let stream = if info.tls {
@@ -323,6 +327,7 @@ impl Connection {
 
 impl RedisConn for Connection {
     async fn send_cmd(&mut self, command: &Cmd) -> RedisResult<Value> {
+        command.check()?;
         if self.poisoned {
             return Err(RedisError::Closed(
                 "Redis connection is poisoned after an earlier error, timeout, or cancellation"
@@ -346,6 +351,7 @@ impl RedisConn for Connection {
         if cmds.is_empty() {
             return Ok(Vec::new());
         }
+        check_not_empty(cmds)?;
         if self.poisoned {
             return Err(RedisError::Closed(
                 "Redis connection is poisoned after an earlier error, timeout, or cancellation"
@@ -410,10 +416,41 @@ async fn connect_tls(_info: &ConnectionInfo, _tcp: TcpStream) -> RedisResult<Str
 // MultiplexedConnection
 // ---------------------------------------------------------------------------
 
+type MuxReply = Result<Vec<Value>, MuxError>;
+
 struct MuxRequest {
     payload: Vec<u8>,
     expected_replies: usize,
-    reply_tx: oneshot::Sender<RedisResult<Vec<Value>>>,
+    reply_tx: oneshot::Sender<MuxReply>,
+}
+
+/// Why a request has no replies.
+pub(crate) struct MuxError {
+    pub(crate) error: RedisError,
+    /// Not a byte of the request was sent: the server has not executed it, for sure.
+    pub(crate) not_sent: bool,
+}
+
+impl MuxError {
+    fn sent(error: RedisError) -> MuxError {
+        MuxError {
+            error,
+            not_sent: false,
+        }
+    }
+
+    fn not_sent(error: RedisError) -> MuxError {
+        MuxError {
+            error,
+            not_sent: true,
+        }
+    }
+
+    fn stopped() -> MuxError {
+        MuxError::not_sent(RedisError::Closed(
+            "multiplexed Redis connection driver stopped".to_string(),
+        ))
+    }
 }
 
 /// A cheap-to-clone, concurrency-safe async Redis connection that pipelines concurrent requests
@@ -439,7 +476,8 @@ impl MultiplexedConnection {
         }
     }
 
-    async fn dispatch(&self, payload: Vec<u8>, expected_replies: usize) -> RedisResult<Vec<Value>> {
+    /// Sends encoded commands in one batch; an error tells whether they may have been executed.
+    pub(crate) async fn dispatch(&self, payload: Vec<u8>, expected_replies: usize) -> MuxReply {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(MuxRequest {
@@ -447,30 +485,31 @@ impl MultiplexedConnection {
                 expected_replies,
                 reply_tx,
             })
-            .map_err(|_| {
-                RedisError::Closed("multiplexed Redis connection driver stopped".to_string())
-            })?;
+            .map_err(|_| MuxError::stopped())?;
 
         let recv_res = match self.response_timeout {
             Some(dur) => timeout(dur, reply_rx).await.map_err(|_| {
-                RedisError::Timeout("timed out waiting for multiplexed Redis reply".to_string())
+                MuxError::sent(RedisError::Timeout(
+                    "timed out waiting for multiplexed Redis reply".to_string(),
+                ))
             })?,
             None => reply_rx.await,
         };
         match recv_res {
             Ok(res) => res,
-            Err(_) => Err(RedisError::Closed(
+            Err(_) => Err(MuxError::sent(RedisError::Closed(
                 "multiplexed Redis connection closed before reply".to_string(),
-            )),
+            ))),
         }
     }
 }
 
 impl RedisConn for MultiplexedConnection {
     async fn send_cmd(&mut self, command: &Cmd) -> RedisResult<Value> {
+        command.check()?;
         let mut payload = Vec::with_capacity(128);
         command.encode_into(&mut payload);
-        let mut replies = self.dispatch(payload, 1).await?;
+        let mut replies = self.dispatch(payload, 1).await.map_err(|e| e.error)?;
         replies.pop().ok_or_else(|| {
             RedisError::Protocol("missing reply from multiplexed connection".to_string())
         })
@@ -480,127 +519,137 @@ impl RedisConn for MultiplexedConnection {
         if cmds.is_empty() {
             return Ok(Vec::new());
         }
+        check_not_empty(cmds)?;
         let mut payload = Vec::with_capacity(cmds.len() * 64);
         for c in cmds {
             c.encode_into(&mut payload);
         }
-        self.dispatch(payload, cmds.len()).await
+        self.dispatch(payload, cmds.len())
+            .await
+            .map_err(|e| e.error)
+    }
+}
+
+// Reads replies strictly in request order, until the connection ends, also
+// while no request waits: a connection the server has closed is not used.
+async fn read_replies(
+    mut reader: RespReader<ReadHalf<Stream>>,
+    mut in_flight: mpsc::UnboundedReceiver<(usize, oneshot::Sender<MuxReply>)>,
+    mut abort: oneshot::Receiver<()>,
+) {
+    'requests: loop {
+        let mut early: Option<Value> = None;
+        let request = select {
+            r = in_flight.recv() => r,
+            res = reader.read_value() => match res {
+                Ok(Some(Value::Push { .. })) => continue 'requests,
+                // (A request is queued here before it is written.)
+                Ok(Some(val)) => match in_flight.try_recv() {
+                    Ok(r) => {
+                        early = Some(val);
+                        Some(r)
+                    }
+                    Err(_) => break 'requests,
+                },
+                _ => break 'requests,
+            },
+        };
+        let Some((count, reply_tx)) = request else {
+            return;
+        };
+        let mut batch = Vec::with_capacity(count);
+        batch.extend(early);
+        while batch.len() < count {
+            let next = select {
+                res = reader.read_value() => res,
+                _ = &mut abort => Err(RedisError::Closed(
+                    "Redis multiplexed connection write failed".to_string(),
+                )),
+            };
+            match next {
+                Ok(Some(Value::Push { .. })) => {}
+                Ok(Some(val)) => batch.push(val),
+                Ok(None) => {
+                    let _ = reply_tx.send(Err(MuxError::sent(RedisError::Closed(
+                        "Redis server closed the connection".to_string(),
+                    ))));
+                    break 'requests;
+                }
+                Err(e) => {
+                    let _ = reply_tx.send(Err(MuxError::sent(e)));
+                    break 'requests;
+                }
+            }
+        }
+        let _ = reply_tx.send(Ok(batch));
+    }
+    // Those that wait have been sent, or will be when this ends.
+    in_flight.close();
+    while let Some((_, reply_tx)) = in_flight.recv().await {
+        let _ = reply_tx.send(Err(MuxError::sent(RedisError::Closed(
+            "Redis multiplexed connection failed".to_string(),
+        ))));
     }
 }
 
 async fn run_mux_driver(
-    mut reader: RespReader<ReadHalf<Stream>>,
+    reader: RespReader<ReadHalf<Stream>>,
     mut writer: WriteHalf<Stream>,
     mut rx: mpsc::UnboundedReceiver<MuxRequest>,
 ) {
-    let (in_flight_tx, mut in_flight_rx) =
-        mpsc::unbounded_channel::<(usize, oneshot::Sender<RedisResult<Vec<Value>>>)>();
-    let (abort_tx, mut abort_rx) = oneshot::channel::<()>();
-
-    // Reader task decodes replies strictly in FIFO request order and exits promptly if the writer
-    // signals transport failure.
-    let reader_task = spawn(async move {
-        let mut aborted = false;
-        while let Some((count, reply_tx)) = in_flight_rx.recv().await {
-            if aborted {
-                let _ = reply_tx.send(Err(RedisError::Closed(
-                    "Redis multiplexed connection write failed".to_string(),
-                )));
-                continue;
-            }
-            let mut batch = Vec::with_capacity(count);
-            let mut failed: Option<RedisError> = None;
-            for _ in 0..count {
-                loop {
-                    let read_fut = reader.read_value();
-                    let next_frame = select {
-                        res = read_fut => Some(res),
-                        _ = &mut abort_rx => None,
-                    };
-                    match next_frame {
-                        Some(Ok(Some(Value::Push { .. }))) => continue,
-                        Some(Ok(Some(val))) => {
-                            batch.push(val);
-                            break;
-                        }
-                        Some(Ok(None)) => {
-                            failed = Some(RedisError::Closed(
-                                "Redis server closed the connection".to_string(),
-                            ));
-                            break;
-                        }
-                        Some(Err(e)) => {
-                            failed = Some(e);
-                            break;
-                        }
-                        None => {
-                            aborted = true;
-                            failed = Some(RedisError::Closed(
-                                "Redis multiplexed connection write failed".to_string(),
-                            ));
-                            break;
-                        }
-                    }
-                }
-                if failed.is_some() {
-                    break;
-                }
-            }
-            if let Some(err) = failed {
-                let _ = reply_tx.send(Err(err));
-                // Fail any remaining queued waiters so callers don't hang.
-                while let Some((_, tx_rem)) = in_flight_rx.recv().await {
-                    let _ = tx_rem.send(Err(RedisError::Closed(
-                        "Redis multiplexed connection failed".to_string(),
-                    )));
-                }
-                break;
-            }
-            let _ = reply_tx.send(Ok(batch));
-        }
-    });
+    let (in_flight_tx, in_flight_rx) = mpsc::unbounded_channel();
+    let (abort_tx, abort_rx) = oneshot::channel::<()>();
+    let mut reader_task = spawn(read_replies(reader, in_flight_rx, abort_rx));
 
     // Writer loop coalesces all immediately queued requests into one write/flush batch.
     let mut write_buf: Vec<u8> = Vec::with_capacity(4096);
     let mut write_failed = false;
-    while let Some(first) = rx.recv().await {
+    let mut reader_ended = false;
+    while !reader_ended && !write_failed {
+        let first = select {
+            r = rx.recv() => r,
+            _ = &mut reader_task => {
+                reader_ended = true;
+                None
+            }
+        };
+        let Some(first) = first else {
+            break;
+        };
         write_buf.clear();
         if write_buf.capacity() > MAX_RETAINED_WRITE_BUF {
             write_buf.shrink_to(DEFAULT_WRITE_BUF_CAP);
         }
-        write_buf.extend_from_slice(first.payload.as_slice());
-        if in_flight_tx
-            .send((first.expected_replies, first.reply_tx))
-            .is_err()
-        {
-            break;
-        }
-        let mut reader_closed = false;
-        while let Ok(next) = rx.try_recv() {
-            write_buf.extend_from_slice(next.payload.as_slice());
-            if in_flight_tx
-                .send((next.expected_replies, next.reply_tx))
-                .is_err()
-            {
-                reader_closed = true;
+        let mut next = Some(first);
+        while let Some(req) = next.take() {
+            if let Err(back) = in_flight_tx.send((req.expected_replies, req.reply_tx)) {
+                let _ = back.0.1.send(Err(MuxError::stopped()));
                 break;
             }
+            write_buf.extend_from_slice(req.payload.as_slice());
+            next = rx.try_recv().ok();
         }
-        if reader_closed {
-            break;
-        }
-        if writer.write_all(write_buf.as_slice()).await.is_err() || writer.flush().await.is_err() {
+        if !write_buf.is_empty()
+            && (writer.write_all(write_buf.as_slice()).await.is_err()
+                || writer.flush().await.is_err())
+        {
             write_failed = true;
-            break;
         }
     }
 
+    // What is still queued has not been sent.
+    rx.close();
+    while let Some(req) = rx.recv().await {
+        let _ = req.reply_tx.send(Err(MuxError::stopped()));
+    }
     drop(in_flight_tx);
-    if write_failed {
+    if write_failed || reader_ended {
         let _ = abort_tx.send(());
         let _ = writer.shutdown().await;
     }
-    let _ = reader_task.await;
+    if !reader_ended {
+        let _ = reader_task.await;
+    }
 }
 
 // ---------------------------------------------------------------------------

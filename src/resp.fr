@@ -287,11 +287,21 @@ fn push_usize_ascii(mut n: usize, out: &mut Vec<u8>) {
 }
 
 /// Buffered async RESP2/RESP3 frame reader wrapping any `AsyncRead + Unpin`.
+///
+/// Cancel-safe: what `read_value` has read of a frame stays here if it is
+/// dropped, and the next one goes on from there.
 pub(crate) struct RespReader<R> {
     reader: R,
     buf: Vec<u8>,
     scratch: Vec<u8>,
     pos: usize,
+    // The unfinished frame: the aggregates around the next element, and the
+    // blob being read (its type byte, its length and its bytes so far).
+    stack: Vec<FrameBuilder>,
+    blob: Option<(u8, usize)>,
+    blob_data: Vec<u8>,
+    // An error left the stream in the middle of a frame.
+    failed: bool,
 }
 
 impl<R: AsyncRead + Unpin> RespReader<R> {
@@ -301,6 +311,10 @@ impl<R: AsyncRead + Unpin> RespReader<R> {
             buf: Vec::with_capacity(8192),
             scratch: vec![0u8; 8192],
             pos: 0,
+            stack: Vec::new(),
+            blob: None,
+            blob_data: Vec::new(),
+            failed: false,
         }
     }
 
@@ -348,62 +362,64 @@ impl<R: AsyncRead + Unpin> RespReader<R> {
         }
     }
 
-    async fn read_exact_bytes(&mut self, len: usize) -> RedisResult<Vec<u8>> {
-        if len > MAX_BULK_LEN {
-            return Err(RedisError::Protocol(
-                format!(
-                "RESP bulk payload length {} exceeds limit",
-                len
-            ),
-            ));
-        }
-        let mut out = Vec::with_capacity(len);
-        while out.len() < len {
+    // Reads self.blob and the CRLF after it.
+    async fn read_blob(&mut self, len: usize) -> RedisResult<Vec<u8>> {
+        while self.blob_data.len() < len + 2 {
             let avail = self.buf.len() - self.pos;
             if avail > 0 {
-                let take = avail.min(len - out.len());
-                out.extend_from_slice(&self.buf[self.pos..self.pos + take]);
+                let take = avail.min(len + 2 - self.blob_data.len());
+                self.blob_data
+                    .extend_from_slice(&self.buf[self.pos..self.pos + take]);
                 self.pos += take;
-            } else {
-                let n = self.fill_buf().await?;
-                if n == 0 {
-                    return Err(RedisError::Closed(
-                        "unexpected EOF while reading RESP bulk payload".to_string(),
-                    ));
-                }
+            } else if self.fill_buf().await? == 0 {
+                return Err(RedisError::Closed(
+                    "unexpected EOF while reading RESP bulk payload".to_string(),
+                ));
             }
         }
-        Ok(out)
-    }
-
-    async fn expect_crlf(&mut self) -> RedisResult<()> {
-        let crlf = self.read_exact_bytes(2).await?;
-        if crlf[0] != b'\r' || crlf[1] != b'\n' {
+        let mut data = std::mem::take(&mut self.blob_data);
+        if &data[len..] != b"\r\n" {
             return Err(RedisError::Protocol(
                 "expected CRLF terminator after RESP bulk payload".to_string(),
             ));
         }
-        Ok(())
+        data.truncate(len);
+        Ok(data)
     }
 
     /// Reads the next complete RESP2/RESP3 frame from the stream.
     ///
     /// Returns `Ok(None)` only on clean EOF at a frame boundary.
     pub(crate) async fn read_value(&mut self) -> RedisResult<Option<Value>> {
+        if self.failed {
+            return Err(RedisError::Closed(
+                "Redis connection failed after an earlier error".to_string(),
+            ));
+        }
         // Check for clean EOF at frame boundary.
-        while self.pos >= self.buf.len() {
-            let n = self.fill_buf().await?;
-            if n == 0 {
-                return Ok(None);
+        if self.stack.is_empty() && self.blob.is_none() {
+            while self.pos >= self.buf.len() {
+                let n = self.fill_buf().await?;
+                if n == 0 {
+                    return Ok(None);
+                }
             }
         }
-        let val = self.read_frame().await?;
-        Ok(Some(val))
+        let res = self.read_frame().await;
+        self.failed = res.is_err();
+        res.map(Some)
     }
 
     async fn read_frame(&mut self) -> RedisResult<Value> {
-        let mut stack: Vec<FrameBuilder> = Vec::new();
         loop {
+            if let Some((prefix, len)) = self.blob {
+                let data = self.read_blob(len).await?;
+                self.blob = None;
+                if let Some(val) = self.add_value(blob_value(prefix, data)) {
+                    return Ok(val);
+                }
+                continue;
+            }
             let line = self.read_line().await?;
             if line.is_empty() {
                 return Err(RedisError::Protocol("empty RESP frame header".to_string()));
@@ -460,9 +476,7 @@ impl<R: AsyncRead + Unpin> RespReader<R> {
                     if len < 0 {
                         ready = Some(Value::Nil);
                     } else {
-                        let data = self.read_exact_bytes(len as usize).await?;
-                        self.expect_crlf().await?;
-                        ready = Some(Value::BulkString(data));
+                        self.start_blob(prefix, len)?;
                     }
                 }
                 b'!' => {
@@ -470,10 +484,7 @@ impl<R: AsyncRead + Unpin> RespReader<R> {
                     if len < 0 {
                         ready = Some(Value::ServerError(String::new()));
                     } else {
-                        let data = self.read_exact_bytes(len as usize).await?;
-                        self.expect_crlf().await?;
-                        let msg = String::from_utf8_lossy(data.as_slice()).into_owned();
-                        ready = Some(Value::ServerError(msg));
+                        self.start_blob(prefix, len)?;
                     }
                 }
                 b'=' => {
@@ -481,19 +492,7 @@ impl<R: AsyncRead + Unpin> RespReader<R> {
                     if len < 0 {
                         ready = Some(Value::Nil);
                     } else {
-                        let raw = self.read_exact_bytes(len as usize).await?;
-                        self.expect_crlf().await?;
-                        if raw.len() >= 4 && raw[3] == b':' {
-                            let format = String::from_utf8_lossy(&raw[..3]).into_owned();
-                            let data = String::from_utf8_lossy(&raw[4..]).into_owned();
-                            ready = Some(Value::VerbatimString { format, data });
-                        } else {
-                            let data = String::from_utf8_lossy(raw.as_slice()).into_owned();
-                            ready = Some(Value::VerbatimString {
-                                format: String::new(),
-                                data,
-                            });
-                        }
+                        self.start_blob(prefix, len)?;
                     }
                 }
                 b'*' => {
@@ -504,12 +503,12 @@ impl<R: AsyncRead + Unpin> RespReader<R> {
                         ready = Some(Value::Array(Vec::new()));
                     } else {
                         let n = validate_aggregate_len(count, "array")?;
-                        if stack.len() >= MAX_RESP_DEPTH {
+                        if self.stack.len() >= MAX_RESP_DEPTH {
                             return Err(RedisError::Protocol(
                                 "RESP nesting depth exceeds limit".to_string(),
                             ));
                         }
-                        stack.push(FrameBuilder::Array {
+                        self.stack.push(FrameBuilder::Array {
                             items: Vec::with_capacity(n.min(4096)),
                             remaining: n,
                         });
@@ -523,12 +522,12 @@ impl<R: AsyncRead + Unpin> RespReader<R> {
                         ready = Some(Value::Set(Vec::new()));
                     } else {
                         let n = validate_aggregate_len(count, "set")?;
-                        if stack.len() >= MAX_RESP_DEPTH {
+                        if self.stack.len() >= MAX_RESP_DEPTH {
                             return Err(RedisError::Protocol(
                                 "RESP nesting depth exceeds limit".to_string(),
                             ));
                         }
-                        stack.push(FrameBuilder::Set {
+                        self.stack.push(FrameBuilder::Set {
                             items: Vec::with_capacity(n.min(4096)),
                             remaining: n,
                         });
@@ -542,12 +541,12 @@ impl<R: AsyncRead + Unpin> RespReader<R> {
                         ready = Some(Value::Map(Vec::new()));
                     } else {
                         let n = validate_aggregate_len(count, "map")?;
-                        if stack.len() >= MAX_RESP_DEPTH {
+                        if self.stack.len() >= MAX_RESP_DEPTH {
                             return Err(RedisError::Protocol(
                                 "RESP nesting depth exceeds limit".to_string(),
                             ));
                         }
-                        stack.push(FrameBuilder::Map {
+                        self.stack.push(FrameBuilder::Map {
                             pairs: Vec::with_capacity(n.min(4096)),
                             pending_key: None,
                             remaining: n,
@@ -563,12 +562,12 @@ impl<R: AsyncRead + Unpin> RespReader<R> {
                         });
                     } else {
                         let n = validate_aggregate_len(count, "push")?;
-                        if stack.len() >= MAX_RESP_DEPTH {
+                        if self.stack.len() >= MAX_RESP_DEPTH {
                             return Err(RedisError::Protocol(
                                 "RESP nesting depth exceeds limit".to_string(),
                             ));
                         }
-                        stack.push(FrameBuilder::Push {
+                        self.stack.push(FrameBuilder::Push {
                             items: Vec::with_capacity(n.min(4096)),
                             remaining: n,
                         });
@@ -581,12 +580,13 @@ impl<R: AsyncRead + Unpin> RespReader<R> {
                         let remaining_values = n.checked_mul(2).ok_or_else(|| {
                             RedisError::Protocol("RESP attribute length overflow".to_string())
                         })?;
-                        if stack.len() >= MAX_RESP_DEPTH {
+                        if self.stack.len() >= MAX_RESP_DEPTH {
                             return Err(RedisError::Protocol(
                                 "RESP nesting depth exceeds limit".to_string(),
                             ));
                         }
-                        stack.push(FrameBuilder::Attribute { remaining_values });
+                        self.stack
+                            .push(FrameBuilder::Attribute { remaining_values });
                     }
                 }
                 other => {
@@ -599,96 +599,135 @@ impl<R: AsyncRead + Unpin> RespReader<R> {
                 }
             }
 
-            while let Some(val) = ready {
-                match stack.pop() {
-                    None => return Ok(val),
-                    Some(FrameBuilder::Array {
-                        mut items,
-                        remaining,
-                    }) => {
-                        items.push(val);
-                        if remaining <= 1 {
-                            ready = Some(Value::Array(items));
-                        } else {
-                            stack.push(FrameBuilder::Array {
-                                items,
-                                remaining: remaining - 1,
-                            });
-                            ready = None;
-                        }
-                    }
-                    Some(FrameBuilder::Set {
-                        mut items,
-                        remaining,
-                    }) => {
-                        items.push(val);
-                        if remaining <= 1 {
-                            ready = Some(Value::Set(items));
-                        } else {
-                            stack.push(FrameBuilder::Set {
-                                items,
-                                remaining: remaining - 1,
-                            });
-                            ready = None;
-                        }
-                    }
-                    Some(FrameBuilder::Push {
-                        mut items,
-                        remaining,
-                    }) => {
-                        items.push(val);
-                        if remaining <= 1 {
-                            let mut it = items.into_iter();
-                            let first = it.next().unwrap_or(Value::Nil);
-                            let kind = first.as_str().unwrap_or("").to_string();
-                            let data: Vec<Value> = it.collect();
-                            ready = Some(Value::Push { kind, data });
-                        } else {
-                            stack.push(FrameBuilder::Push {
-                                items,
-                                remaining: remaining - 1,
-                            });
-                            ready = None;
-                        }
-                    }
-                    Some(FrameBuilder::Map {
-                        mut pairs,
-                        pending_key,
-                        remaining,
-                    }) => match pending_key {
-                        None => {
-                            stack.push(FrameBuilder::Map {
-                                pairs,
-                                pending_key: Some(val),
-                                remaining,
-                            });
-                            ready = None;
-                        }
-                        Some(k) => {
-                            pairs.push((k, val));
-                            if remaining <= 1 {
-                                ready = Some(Value::Map(pairs));
-                            } else {
-                                stack.push(FrameBuilder::Map {
-                                    pairs,
-                                    pending_key: None,
-                                    remaining: remaining - 1,
-                                });
-                                ready = None;
-                            }
-                        }
-                    },
-                    Some(FrameBuilder::Attribute { remaining_values }) => {
-                        if remaining_values > 1 {
-                            stack.push(FrameBuilder::Attribute {
-                                remaining_values: remaining_values - 1,
-                            });
-                        }
+            if let Some(val) = ready
+                && let Some(val) = self.add_value(val)
+            {
+                return Ok(val);
+            }
+        }
+    }
+
+    // A blob follows: its bytes, then CRLF.
+    fn start_blob(&mut self, prefix: u8, len: isize) -> RedisResult<()> {
+        let len = len as usize;
+        if len > MAX_BULK_LEN {
+            return Err(RedisError::Protocol(
+                format!("RESP bulk payload length {} exceeds limit", len),
+            ));
+        }
+        self.blob = Some((prefix, len));
+        Ok(())
+    }
+
+    // An element is complete: goes into the aggregate around it. Gives the
+    // whole frame at its end.
+    fn add_value(&mut self, val: Value) -> Option<Value> {
+        let mut ready = Some(val);
+        while let Some(val) = ready {
+            match self.stack.pop() {
+                None => return Some(val),
+                Some(FrameBuilder::Array {
+                    mut items,
+                    remaining,
+                }) => {
+                    items.push(val);
+                    if remaining <= 1 {
+                        ready = Some(Value::Array(items));
+                    } else {
+                        self.stack.push(FrameBuilder::Array {
+                            items,
+                            remaining: remaining - 1,
+                        });
                         ready = None;
                     }
                 }
+                Some(FrameBuilder::Set {
+                    mut items,
+                    remaining,
+                }) => {
+                    items.push(val);
+                    if remaining <= 1 {
+                        ready = Some(Value::Set(items));
+                    } else {
+                        self.stack.push(FrameBuilder::Set {
+                            items,
+                            remaining: remaining - 1,
+                        });
+                        ready = None;
+                    }
+                }
+                Some(FrameBuilder::Push {
+                    mut items,
+                    remaining,
+                }) => {
+                    items.push(val);
+                    if remaining <= 1 {
+                        let mut it = items.into_iter();
+                        let first = it.next().unwrap_or(Value::Nil);
+                        let kind = first.as_str().unwrap_or("").to_string();
+                        let data: Vec<Value> = it.collect();
+                        ready = Some(Value::Push { kind, data });
+                    } else {
+                        self.stack.push(FrameBuilder::Push {
+                            items,
+                            remaining: remaining - 1,
+                        });
+                        ready = None;
+                    }
+                }
+                Some(FrameBuilder::Map {
+                    mut pairs,
+                    pending_key,
+                    remaining,
+                }) => match pending_key {
+                    None => {
+                        self.stack.push(FrameBuilder::Map {
+                            pairs,
+                            pending_key: Some(val),
+                            remaining,
+                        });
+                        ready = None;
+                    }
+                    Some(k) => {
+                        pairs.push((k, val));
+                        if remaining <= 1 {
+                            ready = Some(Value::Map(pairs));
+                        } else {
+                            self.stack.push(FrameBuilder::Map {
+                                pairs,
+                                pending_key: None,
+                                remaining: remaining - 1,
+                            });
+                            ready = None;
+                        }
+                    }
+                },
+                Some(FrameBuilder::Attribute { remaining_values }) => {
+                    if remaining_values > 1 {
+                        self.stack.push(FrameBuilder::Attribute {
+                            remaining_values: remaining_values - 1,
+                        });
+                    }
+                    ready = None;
+                }
             }
         }
+        None
+    }
+}
+
+fn blob_value(prefix: u8, data: Vec<u8>) -> Value {
+    match prefix {
+        b'!' => Value::ServerError(String::from_utf8_lossy(data.as_slice()).into_owned()),
+        b'=' if data.len() >= 4 && data[3] == b':' => Value::VerbatimString {
+            format: String::from_utf8_lossy(&data[..3]).into_owned(),
+            data: String::from_utf8_lossy(&data[4..]).into_owned(),
+        },
+        b'=' => Value::VerbatimString {
+            format: String::new(),
+            data: String::from_utf8_lossy(data.as_slice()).into_owned(),
+        },
+        _ => Value::BulkString(data),
     }
 }
 
