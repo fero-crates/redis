@@ -548,15 +548,11 @@ fn exec_single_cmd(
             .and_then(|l| l.pop())
             .map_or(Value::Nil, |v| Value::BulkString(v.into_bytes())),
         "LRANGE" => {
-            let items = st
-                .lists
-                .get(&args[1])
-                .map(|l| {
-                    l.iter()
-                        .map(|v| Value::BulkString(v.as_bytes().to_vec()))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let items = st.lists.get(&args[1]).map_or_default(|l| {
+                l.iter()
+                    .map(|v| Value::BulkString(v.as_bytes().to_vec()))
+                    .collect()
+            });
             Value::Array(items)
         }
         "LLEN" => Value::Int(st.lists.get(&args[1]).map_or(0, |l| l.len()) as i64),
@@ -581,15 +577,11 @@ fn exec_single_cmd(
             }
         }
         "SMEMBERS" => {
-            let items: Vec<Value> = st
-                .sets
-                .get(&args[1])
-                .map(|s| {
-                    s.keys()
-                        .map(|m| Value::BulkString(m.as_bytes().to_vec()))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let items: Vec<Value> = st.sets.get(&args[1]).map_or_default(|s| {
+                s.keys()
+                    .map(|m| Value::BulkString(m.as_bytes().to_vec()))
+                    .collect()
+            });
             if resp3 {
                 Value::Set(items)
             } else {
@@ -622,8 +614,7 @@ fn exec_single_cmd(
             let mut pairs: Vec<(String, f64)> = st
                 .zsets
                 .get(&args[1])
-                .map(|z| z.iter().map(|(m, s)| (m.clone(), *s)).collect())
-                .unwrap_or_default();
+                .map_or_default(|z| z.iter().map(|(m, s)| (m.clone(), *s)).collect());
             pairs.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
             if withscores {
                 let mut out = Vec::new();

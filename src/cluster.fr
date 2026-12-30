@@ -252,9 +252,7 @@ impl ClusterConnection {
 
         let mut last_err: Option<RedisError> = None;
         for addr in candidates {
-            let fallback_host = split_host_port(addr.as_str())
-                .map(|(h, _)| h)
-                .unwrap_or_default();
+            let fallback_host = split_host_port(addr.as_str()).map_or_default(|(h, _)| h);
             match self.get_or_connect_node(addr.as_str(), false).await {
                 Ok(mut node_conn) => {
                     let query = cmd("CLUSTER").arg("SLOTS");
